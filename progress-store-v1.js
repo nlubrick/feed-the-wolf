@@ -5,7 +5,8 @@
    Saves from 1.0.0 have no revision; they count as revision 0, and on a tie the web view's own copy wins, as it did in 1.0.0.
 
    Each copy is read as one of: "ok" (here is its text), "missing" (there is definitely no copy) or "error" (it could not be
-   read, or did not answer in time). An error is never treated as missing. If any copy could not be read, recovery does not
+   read, or did not answer in time). An error is never treated as missing; only storage that does not exist here at all
+   (no native plugin, no IndexedDB) counts as having no copy. If any copy could not be read, recovery does not
    repair or overwrite anything, the game saves nothing (blocked), and the game retries until every copy can be compared.
 
    The same-origin browser stores are independent of Test/real-money entitlements.
@@ -13,10 +14,6 @@
 (function(root){
 "use strict";
 const KEY="ftw-save", FALLBACK="ftw-save-backup-v1", DB_NAME="ftw-progress-backup-v1", STORE="snapshots", SLOT="latest", LIMIT=2000000;
-/* Set once this device has written or read an IndexedDB copy. Until then, an IndexedDB that cannot even be opened cannot
-   be holding one of our saves (it never accepted one), so it counts as missing rather than blocking every save forever on a
-   browser without working IndexedDB. Once marked, any IndexedDB failure counts as a failed read. */
-const DB_MARK="ftw-save-idb-v1";
 const READ_TIMEOUT=2500, OPEN_TIMEOUT=3000, ATTEMPTS=3, RETRY_DELAY=300;
 let dbReady=null, pending=Promise.resolve(), damaged=false, uncertain=false;
 const later=(f,ms)=>typeof setTimeout==="function"?setTimeout(f,ms):null;
@@ -44,9 +41,10 @@ function readLocalCopy(key){
  try{const v=root.localStorage.getItem(key);return v===null||v===undefined?{status:"missing"}:{status:"ok",text:String(v)};}
  catch(e){return{status:"error",reason:"storage unavailable"};}
 }
-function markDB(){try{root.localStorage.setItem(DB_MARK,"1");}catch(e){}}
-function dbMarked(){try{return root.localStorage.getItem(DB_MARK)==="1";}catch(e){return true;}}
-/* Resolves {status:"ok",db}, {status:"missing"} (no IndexedDB here) or {status:"error"}. A failed open is retried next time. */
+/* Resolves {status:"ok",db}, {status:"missing"} or {status:"error"}. Only a browser with no IndexedDB at all counts as
+   missing: it can never have held a copy. Any open that fails, is blocked or does not answer means the contents are
+   unknown (1.0.0 wrote copies here, and the web view's own storage can be lost on its own), so it is a failed read.
+   A failed open is retried next time. */
 function openDB(){
  if(dbReady)return dbReady;
  dbReady=new Promise(resolve=>{
@@ -67,11 +65,11 @@ function openDB(){
 async function readDB(){
  const o=await openDB();
  if(o.status==="missing")return{status:"missing"};
- if(o.status!=="ok")return dbMarked()?{status:"error",reason:o.reason}:{status:"missing"};
+ if(o.status!=="ok")return{status:"error",reason:o.reason};
  return new Promise(resolve=>{
   try{
    const tx=o.db.transaction(STORE,"readonly"),r=tx.objectStore(STORE).get(SLOT);
-   r.onsuccess=()=>{const v=r.result;if(v===undefined||v===null)resolve({status:"missing"});else{markDB();resolve({status:"ok",text:typeof v==="string"?v:""});}};
+   r.onsuccess=()=>{const v=r.result;if(v===undefined||v===null)resolve({status:"missing"});else resolve({status:"ok",text:typeof v==="string"?v:""});};
    r.onerror=()=>resolve({status:"error",reason:"read"});
    tx.onabort=()=>resolve({status:"error",reason:"read"});
   }catch(e){dbReady=null;resolve({status:"error",reason:"read"});}
@@ -83,7 +81,7 @@ async function writeDB(text){
   try{
    const tx=o.db.transaction(STORE,"readwrite");
    tx.objectStore(STORE).put(text,SLOT);
-   tx.oncomplete=()=>{markDB();resolve(true);};
+   tx.oncomplete=()=>resolve(true);
    tx.onerror=()=>resolve(false);tx.onabort=()=>resolve(false);
   }catch(e){dbReady=null;resolve(false);}
  });

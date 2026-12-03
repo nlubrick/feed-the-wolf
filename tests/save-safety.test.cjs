@@ -126,7 +126,7 @@ const GAME=[
   ...["ownsFullGame","hasFullAccess","stageForPuzzle","canEnterBonus","canPlay","nativeStore","storeGemCredits",
       "acceptGemPacks","noteStore","acceptEntitlement","placeAt","resumeUnlockedPlay","refreshStoreEntitlement",
       "storeAction","buyGemPack","secureSave","save","writeSave","start","bootGame","recheckProgress",
-      "storeLocked","storeIdle","lockForStore","finishBonusStage","listenForStoreChanges","storeChanged","redeemOfferCode"].map(fn),
+      "storeLocked","storeIdle","lockForStore","finishBonusStage","saveWarning","listenForStoreChanges","storeChanged","redeemOfferCode"].map(fn),
   between("const SAVE_NOT_CONFIRMED","\n")
 ].join("\n");
 assert.match(GAME,/let lastStoreSeq = 0;/);
@@ -142,7 +142,7 @@ function game({local=webStorage(),prefs=null,store=null,idb=null}={}){
   const ctx={window,localStorage:local,console:{warn(){}},events,setTimeout:fastTimeout,clearTimeout,
     location:{reload(){page.reloads++;events.push(["reload"]);}},
     document:{body:{classList:{add:c=>page.bodyClasses.add(c),remove:c=>page.bodyClasses.delete(c)}}},
-    $:id=>els[id]||(els[id]={id,textContent:"",hidden:id==="store-lock"||id==="store-lock-reload",disabled:false}),els};
+    $:id=>els[id]||(els[id]={id,textContent:"",hidden:id==="store-lock"||id==="store-lock-reload"||id==="save-warning",disabled:false}),els};
   const stubs=`
     var li=0,campaignStage=1,hardOn=false,daily=false,cleared={},stars={},owned={},worn={},gemUnlocked={},bonusResults={},
         legacyBonusGems=0,hints=0,hintPaid={},dailyDone={},seen={},fails={},gems=0,
@@ -457,7 +457,8 @@ test("Native read fails at launch: nothing is overwritten, nothing saves, and th
   assert.ok(prefs.log.length===0,"no native write at all");
   assert.equal(g.save(),null,"saving is blocked");
   assert.equal(await g.secureSave(),false,"so is any purchase or restore");
-  assert.ok(g.events.some(e=>e[0]==="toast"&&/could not be read/.test(e[1])));
+  assert.equal(g.els["save-warning"].hidden,false,"a note stays on screen while saving is blocked");
+  assert.match(g.els["save-warning"].textContent,/isn't being saved/);
   await tick(120);                                         // retries keep failing: still nothing written
   assert.equal(rev(prefs.data.get("ftw-save")),20);assert.equal(local.getItem("ftw-save"),primary);assert.equal(g.page.reloads,0);
   prefs.failGets=0;                                        // native storage answers again
@@ -513,15 +514,14 @@ test("IndexedDB read failure: same protection, no overwrite until it can be read
   const after=game({local,idb});after.set({fullGame:true});await after.bootGame({});
   assert.equal(after.get().li,7);assert.equal(after.get().owned.frog,true);
 });
-test("IndexedDB that cannot be opened after it has held a save blocks saving; one that never worked does not",async()=>{
-  const used=fakeIndexedDB();used.st.failOpen=1e9;
-  const r1=await loadProgress(webStorage({"ftw-save":saveText(1,4),"ftw-save-idb-v1":"1"}),used).recover(null,{attempts:2,retryDelay:1});
+test("An IndexedDB that fails to open is a failed read; only a browser with no IndexedDB counts as having no copy",async()=>{
+  const failing=fakeIndexedDB();failing.st.failOpen=1e9;
+  const r1=await loadProgress(webStorage({"ftw-save":saveText(1,4)}),failing).recover(null,{attempts:2,retryDelay:1});
   assert.equal(r1.uncertain,true);assert.deepEqual([...r1.failed],["browser-backup"]);
-  const never=fakeIndexedDB();never.st.failOpen=1e9;
   const local=webStorage({"ftw-save":saveText(1,4)});
-  const g=game({local,idb:never});g.set({fullGame:true});
+  const g=game({local});g.set({fullGame:true});                   // indexedDB: null, as on a browser without it
   await g.bootGame({});
-  assert.ok(rev(local.getItem("ftw-save"))>4,"this browser never kept an IndexedDB copy, so play saves normally");
+  assert.ok(rev(local.getItem("ftw-save"))>4,"no IndexedDB at all: play saves normally");
 });
 test("A real comparison of all four copies, IndexedDB included: the highest revision wins and every copy is repaired",async()=>{
   const idb=fakeIndexedDB();idb.st.created=true;idb.st.data.set("latest",saveText(9,25,{owned:{wolf:true,owl:true}}));
@@ -626,6 +626,60 @@ test("A timed mini-game that ends behind the store sheet is finished only after 
   release();release();                                     // releasing twice is harmless
   await settle();
   assert.equal(g.get().bonusResults[50],"win");
+});
+
+/* ================= Re-audit of e47c436: the two exact cases ================= */
+test("Bridge: only an explicit {value: null} from Preferences means 'no copy'; anything else is a failed read",async()=>{
+  const answers=[[{value:null},"missing"],[{value:"{}"},"ok"],[{},"error"],[{value:undefined},"error"],[{value:5},"error"],
+    [null,"error"],[undefined,"error"],["text","error"]];
+  for(const [answer,status] of answers){
+    const b=loadBridge().FTWStoreBridge.backup({set:async()=>{},get:async()=>answer});
+    assert.equal((await b.read()).status,status,JSON.stringify(answer===undefined?"undefined":answer));
+  }
+});
+test("Preferences.get answering {} does not let primary revision 10 overwrite native revision 20",async()=>{
+  const prefs=preferences();prefs.data.set("ftw-save",saveText(7,20,{owned:{wolf:true,frog:true}}));
+  const realGet=prefs.get;let empty=true;
+  prefs.get=o=>empty?Promise.resolve({}):realGet(o);         // the plugin answers an empty object
+  const primary=saveText(0,10),local=webStorage({"ftw-save":primary});
+  const g=game({local,prefs});g.set({fullGame:true});
+  await g.bootGame({});
+  assert.equal(rev(prefs.data.get("ftw-save")),20,"native revision 20 is not overwritten");
+  assert.equal(local.getItem("ftw-save"),primary);assert.equal(g.save(),null);
+  assert.equal(g.els["save-warning"].hidden,false);
+  empty=false;await tick(150);                               // a real answer arrives on a later check
+  assert.equal(g.page.reloads,1);assert.equal(rev(local.getItem("ftw-save")),20);
+  const after=game({local,prefs});after.set({fullGame:true});await after.bootGame({});
+  assert.equal(after.get().li,7);assert.equal(after.get().owned.frog,true);
+});
+test("IndexedDB revision 20, primary revision 10, no marker, first open fails and the next succeeds: revision 20 wins",async()=>{
+  const idb=fakeIndexedDB();idb.st.created=true;idb.st.data.set("latest",saveText(7,20,{owned:{wolf:true,frog:true}}));
+  idb.st.failOpen=1;
+  const primary=saveText(0,10),local=webStorage({"ftw-save":primary});
+  assert.equal(local.getItem("ftw-save-idb-v1"),null,"a 1.0.0 device: no marker");
+  const r=await loadProgress(local,idb).recover(null,{retryDelay:1});
+  assert.equal(r.uncertain,undefined);assert.equal(r.source,"browser-backup");assert.equal(r.rev,20);
+  assert.equal(rev(idb.st.data.get("latest")),20,"never overwritten with revision 10");
+  assert.equal(rev(local.getItem("ftw-save")),20,"the primary copy is repaired from it");
+  // Through the game: an open that keeps failing blocks saving until it succeeds, then revision 20 loads.
+  const idb2=fakeIndexedDB();idb2.st.created=true;idb2.st.data.set("latest",saveText(7,20,{owned:{wolf:true,frog:true}}));
+  idb2.st.failOpen=1e9;
+  const local2=webStorage({"ftw-save":primary});
+  const g=game({local:local2,idb:idb2});g.set({fullGame:true});
+  await g.bootGame({});
+  assert.equal(g.save(),null);assert.equal(rev(idb2.st.data.get("latest")),20);assert.equal(idb2.st.puts,0);
+  idb2.st.failOpen=0;await tick(150);
+  assert.equal(g.page.reloads,1);
+  const after=game({local:local2,idb:idb2});after.set({fullGame:true});await after.bootGame({});
+  assert.equal(after.get().li,7);assert.equal(after.get().owned.frog,true);
+});
+test("The note at the bottom of the screen goes away once every copy can be read and saving resumes",async()=>{
+  const prefs=preferences();prefs.data.set("ftw-save",saveText(2,5));prefs.failGets=1e9;
+  const g=game({local:webStorage({"ftw-save":saveText(3,9)}),prefs});g.set({fullGame:true});
+  await g.bootGame({});
+  assert.equal(g.els["save-warning"].hidden,false);
+  prefs.failGets=0;await tick(150);
+  assert.equal(g.els["save-warning"].hidden,true);assert.equal(g.page.reloads,0);
 });
 
 /* ================= Validation and import ================= */
