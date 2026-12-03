@@ -71,6 +71,21 @@ A beta app with keys uses each store's sandbox: TestFlight on iPhone, a licensed
 - Nothing is saved until the saved game has been loaded. At launch the store has not yet confirmed the full game, so the demo shows a free level; the save keeps the real level, campaign stage and Hard Mode until the store confirms, then play returns there.
 - Store calls run one at a time and are numbered; an older answer cannot replace a newer one, and within a session a gem-pack count never goes down.
 
+## Free codes for friends and family
+
+Offer codes are set up in App Store Connect; no app update is needed to hand them out.
+
+1. App Store Connect › Feed the Wolf › In-App Purchases › **The Full Adventure** › Offer Codes › Create Offer.
+2. Reference name (e.g. "Friends and family"), price **Free**, then either one-time-use codes (download the list) or one custom code with a redemption limit.
+3. Codes can take up to an hour to work. Make a **sandbox** code first and redeem it on a TestFlight build to check it.
+4. Friends redeem in the App Store app (profile › Redeem Gift Card or Code) or with `https://apps.apple.com/redeem?ctx=offercodes&id=6835606492&code=CODE`, then open the game. On the current 1.0.0 they may need to tap **Restore Purchases**. From this release on, the game also unlocks by itself when Apple confirms a code (store change listener), and the unlock screen has **Have a code? Redeem it**, which opens Apple's own code sheet (iPhone only; same save checkpoint and lock as a purchase).
+
+Family alternative: turning on **Family Sharing** for The Full Adventure shares one purchase with up to five family members automatically. Apple does not let you turn it off again.
+
+## Ratings
+
+The game asks for a rating with the stores' own dialog (`@capacitor-community/in-app-review`) after the player's 10th, 40th and 80th cleared level, each once and at least 60 days apart; Apple shows it at most three times a year and not in TestFlight. Help has an **Enjoying it? Rate Feed the Wolf** button that opens the store's review page. Neither appears on the web.
+
 ## Known limitations (1.0.1)
 
 These are not fixed in 1.0.1; fixing them needs accounts or a cloud save, which is a separate project.

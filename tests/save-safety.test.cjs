@@ -126,7 +126,7 @@ const GAME=[
   ...["ownsFullGame","hasFullAccess","stageForPuzzle","canEnterBonus","canPlay","nativeStore","storeGemCredits",
       "acceptGemPacks","noteStore","acceptEntitlement","placeAt","resumeUnlockedPlay","refreshStoreEntitlement",
       "storeAction","buyGemPack","secureSave","save","writeSave","start","bootGame","recheckProgress",
-      "storeLocked","storeIdle","lockForStore","finishBonusStage"].map(fn),
+      "storeLocked","storeIdle","lockForStore","finishBonusStage","listenForStoreChanges","storeChanged","redeemOfferCode"].map(fn),
   between("const SAVE_NOT_CONFIRMED","\n")
 ].join("\n");
 assert.match(GAME,/let lastStoreSeq = 0;/);
@@ -167,7 +167,7 @@ function game({local=webStorage(),prefs=null,store=null,idb=null}={}){
   `;
   vm.runInNewContext(stubs+GAME+`
     this.api={save,secureSave,start,bootGame,storeAction,buyGemPack,refreshStoreEntitlement,acceptGemPacks,storeGemCredits,
-      storeLocked,lockForStore,finishBonusStage,
+      storeLocked,lockForStore,finishBonusStage,redeemOfferCode,storeChanged,
       get:()=>({li,campaignStage,hardOn,fullGame,progressReady,heldPosition,saveRev,nativeGemPacks,gems,reloadPending,owned,bonusResults}),
       set:o=>{if("li" in o)li=o.li;if("fullGame" in o)fullGame=o.fullGame;if("hardOn" in o)hardOn=o.hardOn;if("owned" in o)owned=o.owned;}};`,ctx);
   return Object.assign(ctx.api,{events,els,local,window,page,locked:()=>!ctx.$("store-lock").hidden});
@@ -654,4 +654,97 @@ test("Importing a save outranks all four copies, and refuses if one cannot be re
   const before=local.getItem("ftw-save");
   await assert.rejects(()=>p.replace(saveText(3,1)),/could not be checked/);
   assert.equal(local.getItem("ftw-save"),before,"nothing written");
+});
+
+/* ======================================================================================================================
+   Offer codes (free full game for friends and family) and the store-change listener
+   ====================================================================================================================== */
+function codeStore(){
+  const s=controlledStore();s.listeners=[];s.redeemed=0;
+  s.redeemCode=()=>{s.calls.push("redeem");s.redeemed++;return Promise.resolve({seq:9});};
+  s.onChange=cb=>{s.listeners.push(cb);return Promise.resolve(true);};
+  s.emit=r=>s.listeners.forEach(cb=>cb(r));
+  return s;
+}
+test("Bridge: Apple's code sheet is offered on iPhone only, one store call at a time",async()=>{
+  const w=loadBridge(),order=[];
+  const plugin={configure:async()=>{},getProducts:async()=>({products:[]}),
+    getCustomerInfo:async()=>{order.push("status");await tick(10);return{customerInfo:{entitlements:{active:{}}}};},
+    presentCodeRedemptionSheet:async()=>{order.push("sheet");}};
+  const ios=w.FTWStoreBridge.create(plugin,"appl_examplekey",w.FTWCatalog,"ios");
+  assert.equal(typeof ios.redeemCode,"function");
+  await Promise.all([ios.status(FULL),ios.redeemCode()]);
+  assert.deepEqual(order,["status","sheet"],"the sheet waits for the store call before it");
+  assert.equal(w.FTWStoreBridge.create(plugin,"goog_examplekey",w.FTWCatalog,"android").redeemCode,undefined);
+  assert.equal(w.FTWStoreBridge.create({...plugin,presentCodeRedemptionSheet:undefined},"appl_examplekey",w.FTWCatalog,"ios").redeemCode,undefined);
+});
+test("Bridge: store changes made outside the game arrive as numbered, verified answers",async()=>{
+  const w=loadBridge();let listener=null;
+  const plugin={configure:async()=>{},getProducts:async()=>({products:[]}),getCustomerInfo:async()=>({customerInfo:{entitlements:{active:{}}}}),
+    addCustomerInfoUpdateListener:async cb=>{listener=cb;return"id1";}};
+  const s=w.FTWStoreBridge.create(plugin,"appl_examplekey",w.FTWCatalog,"ios"),got=[];
+  assert.equal(await s.onChange(r=>got.push(r)),true);
+  const before=await s.status(FULL);
+  listener({entitlements:{active:{full_game:{isActive:true}}},nonSubscriptionTransactions:[]});
+  assert.equal(got.length,1);
+  assert.equal(got[0].verified,true);assert.equal(got[0].entitled,true);assert.equal(got[0].productId,FULL);
+  assert.ok(got[0].seq>before.seq);
+  listener(null);assert.equal(got[1].verified,false,"an empty update grants nothing");
+  const old=w.FTWStoreBridge.create({...plugin,addCustomerInfoUpdateListener:undefined},"appl_examplekey",w.FTWCatalog,"ios");
+  assert.equal(await old.onChange(()=>{}),false);
+});
+test("Redeeming a code: checkpoint first, screen locked while Apple's sheet opens, game unlocks when Apple confirms",async()=>{
+  const store=codeStore(),prefs=preferences(),local=webStorage({"ftw-save":saveText(4,8)});
+  const g=game({local,prefs,store});
+  await g.bootGame({});await settle();
+  assert.equal(store.listeners.length,1,"the game listens for store changes from launch");
+  const redeeming=g.redeemOfferCode();
+  assert.equal(g.storeLocked(),true);
+  await redeeming;
+  assert.deepEqual(store.calls.filter(c=>c!=="status"),["redeem"]);
+  assert.equal(rev(prefs.data.get("ftw-save")),rev(local.getItem("ftw-save")),"native storage held the save before the sheet");
+  assert.equal(g.storeLocked(),false);
+  assert.match(g.els["unlock-status"].textContent,/Enter your code/);
+  store.emit(ENTITLED(10));await settle();                  // Apple confirmed the code
+  assert.equal(g.get().fullGame,true);
+});
+test("Redeeming a code never opens Apple's sheet when the save cannot be confirmed",async()=>{
+  const store=codeStore(),g=game({local:webStorage({"ftw-save":saveText(4,8)}),prefs:preferences({failSets:99}),store});
+  await g.bootGame({});await settle();
+  await within(g.redeemOfferCode());
+  assert.equal(store.redeemed,0);assert.equal(g.storeLocked(),false);
+  assert.match(g.els["unlock-status"].textContent,/could not be saved safely/);
+});
+test("A code redeemed in the App Store app while the game shows the demo unlocks it and returns the player to their level",async()=>{
+  const store=codeStore(),prefs=preferences();
+  const local=webStorage({"ftw-save":saveText(30,14,{hard:true})});
+  const g=game({local,prefs,store});
+  const early=g.storeChanged(ENTITLED(3));                 // an update before the game has loaded its progress
+  await settle();
+  assert.equal(g.get().fullGame,false,"waits for progress to load");
+  assert.equal(JSON.parse(local.getItem("ftw-save")).li,30,"and writes nothing");
+  await g.bootGame({});await within(early);await settle();
+  assert.equal(g.get().fullGame,true);assert.equal(g.get().li,30);assert.equal(g.get().hardOn,true);
+  // The usual order: the game is up showing the demo, then the code is confirmed.
+  const store2=codeStore(),local2=webStorage({"ftw-save":saveText(30,14,{hard:true})});
+  const g2=game({local:local2,prefs:preferences(),store:store2});
+  await g2.bootGame({});await settle();
+  assert.equal(g2.get().li,4,"demo view");assert.equal(JSON.parse(local2.getItem("ftw-save")).li,30);
+  store2.emit(ENTITLED(4));await settle();
+  assert.equal(g2.get().li,30);assert.equal(g2.get().hardOn,true);
+  assert.equal(JSON.parse(local2.getItem("ftw-save")).li,30);
+});
+test("A store change that arrives during a purchase waits until the purchase has finished",async()=>{
+  const store=codeStore(),prefs=preferences(),g=game({local:webStorage({"ftw-save":saveText(3,5)}),prefs,store});
+  await g.bootGame({});await settle();
+  const buying=g.buyGemPack("ftw_gems_50");await settle();
+  store.emit({productId:FULL,seq:20,verified:true,entitled:false,gemPacks:{ftw_gems_400:1},prices:{}});await settle();
+  assert.equal(g.storeGemCredits(),0,"nothing applied while locked");
+  store.pending.find(p=>p.kind==="purchase").resolve({productId:"ftw_gems_50",seq:21,verified:true,entitled:false,gemPacks:{ftw_gems_50:1},prices:{}});
+  await buying;await settle();
+  assert.equal(g.storeGemCredits(),50,"the purchase's own answer is taken; the older change is not applied over it");
+});
+test("The code button is on the unlock screen, hidden unless Apple's sheet is available",()=>{
+  assert.match(html,/<button class="linkish" id="unlock-redeem" type="button" hidden>Have a code\? Redeem it<\/button>/);
+  assert.match(html,/\$\("unlock-redeem"\)\.hidden = !\(native && typeof native\.redeemCode === "function"\) \|\| hasFullAccess\(\);/);
 });

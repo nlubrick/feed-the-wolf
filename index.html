@@ -334,6 +334,7 @@ button.quiet.danger[aria-pressed="true"]{background:var(--lava);border-color:var
 /*BETA-END*/
 #store-lock{position:fixed;inset:0;z-index:2000;display:grid;place-items:center;padding:24px;background:#120c24b8;touch-action:none;overscroll-behavior:contain}
 #store-lock[hidden]{display:none}
+.rate-app{text-align:center;margin:18px 0 6px}
 #store-lock .store-lock-card{display:grid;gap:12px;max-width:320px;padding:18px 20px;border:2px solid #efbd67;border-radius:16px;background:#24193f;color:#fff;text-align:center;font:800 15px/1.35 var(--body)}
 #store-lock .store-lock-card p{margin:0}
 .ftw-toast{position:fixed;top:max(15px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);background:#24513f;color:#f5fff9;border:2px solid #86e5b2;border-radius:13px;box-shadow:0 8px 40px #0008;padding:13px 18px;z-index:1500;font:800 13px/1.3 var(--body);max-width:90vw;text-align:center;pointer-events:none}
@@ -455,6 +456,7 @@ button.quiet.danger[aria-pressed="true"]{background:var(--lava);border-color:var
       <div class="unlock-price"><span id="unlock-price">$2.99</span><small>One-time purchase · No subscription</small></div>
       <button class="go" id="unlock-buy" type="button" disabled>Unlock the full game</button>
       <button class="quiet" id="unlock-restore" type="button" disabled>Restore purchases</button>
+      <button class="linkish" id="unlock-redeem" type="button" hidden>Have a code? Redeem it</button>
       <p class="unlock-note" id="unlock-status" role="status" aria-live="polite">Purchases are available in the Feed the Wolf app.</p>
       <!--BETA-START--><p class="ftw-test-checkout" id="test-checkout-label" hidden>TEST PURCHASE ONLY · NO PAYMENT WILL BE TAKEN</p>
       <button class="quiet" id="developer-from-unlock" type="button" hidden>Developer tools</button><!--BETA-END-->
@@ -528,6 +530,7 @@ button.quiet.danger[aria-pressed="true"]{background:var(--lava);border-color:var
     <li><b>Undo</b> takes back your last pull. <b>Hint</b> costs a gem and lights up a pin that still leads to a win.</li>
     <li><b>Stars:</b> clear a level with no failed tries for three. Stars are gems, and gems buy all outfits and pets in the Store. <b>Hard mode</b> rebuilds the level you are on.</li>
   </ul>
+  <p class="rate-app"><button class="go" id="rate-app" type="button" hidden>Enjoying it? Rate Feed the Wolf</button></p>
   <p class="legal-links"><a href="https://feed-the-wolf.onrender.com/support.html" target="_blank" rel="noopener">Help &amp; support</a> · <a href="https://feed-the-wolf.onrender.com/privacy.html" target="_blank" rel="noopener">Privacy policy</a></p>
  </section>
 
@@ -2539,6 +2542,8 @@ function updateStoreButtons(){
   const native = nativeStore(), practice = !native && !!(BETA && BETA.checkoutReady());
   $("unlock-buy").disabled = storeBusy || hasFullAccess() || (!native && !practice);
   $("unlock-restore").disabled = storeBusy || (!native && !practice);
+  $("unlock-redeem").hidden = !(native && typeof native.redeemCode === "function") || hasFullAccess();
+  $("unlock-redeem").disabled = storeBusy;
   $("unlock-buy").textContent = storeBusy ? "Checking purchase…" : hasFullAccess() ? "Full game unlocked" : "Unlock the full game";
   $("unlock-restore").textContent = "Restore purchases";
   if (fullGame) $("unlock-status").textContent = "Full game unlocked. Thanks for feeding the wolf!";
@@ -2662,6 +2667,37 @@ async function storeAction(action){
   }catch(e){release();storeBusy=false;updateStoreButtons();$("unlock-status").textContent="The store is unavailable. Please try again.";}
   finally{release();storeBusy=false;}
 }
+/* Offer codes (App Store Connect › In-App Purchases › The Full Adventure › Offer Codes): a free full game for friends
+   and family. Opening Apple's code sheet is treated like a purchase: checkpoint first, nothing else changes meanwhile.
+   What the code unlocks arrives through the store's change listener (storeChanged), as do codes redeemed in the App
+   Store app or through a redeem link. */
+async function redeemOfferCode(){
+  const native = nativeStore();
+  if (storeBusy || !native || typeof native.redeemCode !== "function") return;
+  storeBusy = true; updateStoreButtons();
+  $("unlock-status").textContent = "Opening Apple's code window…";
+  const release = lockForStore();
+  let message = "";
+  try {
+    if (!await secureSave()){ message = SAVE_NOT_CONFIRMED; return; }
+    try { await native.redeemCode(); } finally { release(); }
+    message = "Enter your code in Apple's window. The full game unlocks as soon as Apple confirms it.";
+  } catch(e){ message = "Codes can't be redeemed here right now. You can also redeem it in the App Store app, then come back."; }
+  finally { release(); storeBusy = false; updateStoreButtons(); if (message && !hasFullAccess()) $("unlock-status").textContent = message; }
+}
+/* The store learned something new about this customer outside a call we made. Same rules as a launch check: wait until
+   progress is loaded and any purchase in progress has finished. */
+async function storeChanged(result){
+  await progressGate;
+  await storeIdle();
+  noteStore(result);
+  if (!fullGame && acceptEntitlement(result)) resumeUnlockedPlay();
+}
+function listenForStoreChanges(){
+  const native = nativeStore();
+  if (native && typeof native.onChange === "function") native.onChange(result => { storeChanged(result); });
+}
+$("unlock-redeem").addEventListener("click",redeemOfferCode);
 $("unlock-buy").addEventListener("click",()=>storeAction("purchase"));
 $("unlock-restore").addEventListener("click",()=>storeAction("restore"));
 $("unlock-back").addEventListener("click",()=>{
@@ -2790,6 +2826,7 @@ function showResult(focus){
       if (prize){ worn[prize.slot] = prize.id; sfx("coin"); }
       gain = gems - had;
       dressWolf(); save(); renderWardrobe();
+      maybeAskForReview();
     }
     el.className = "result win";
     el.innerHTML = '<div class="stars" role="img" aria-label="' + st + ' of 3 stars">' + "★".repeat(st) + "<i>" + "★".repeat(3 - st) + "</i></div><h2>" + (lastLv ? "The final feast!" : "Dinner is served") + "</h2>" +
@@ -2985,6 +3022,40 @@ $("shop").addEventListener("click",e=>{
   syncPrizes();dressWolf();save();renderWardrobe();
 });
 function menu(){}
+/* ---------- ratings ---------- */
+/* Asks for an App Store / Google Play rating with the stores' own dialog, after the player's 10th, 40th and 80th cleared
+   level (only full-game players get that far), each at most once and at least 60 days apart. Apple and Google decide
+   whether the dialog actually appears (Apple: at most three times a year). Never during a purchase or a daily puzzle. */
+const REVIEW_KEY = "ftw-review-asked", REVIEW_MILESTONES = [10, 40, 80], REVIEW_GAP_MS = 60 * 864e5;
+const APP_STORE_REVIEW_URL = "https://apps.apple.com/app/id6835606492?action=write-review";
+const PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=com.failureentertainment.feedthewolf";
+function reviewDue(clearedCount, asked, now){
+  const reached = REVIEW_MILESTONES.filter(m => clearedCount >= m && !asked[m]);
+  if (!reached.length) return null;
+  const last = Math.max(0, ...Object.values(asked).filter(Number.isFinite));
+  return now - last >= REVIEW_GAP_MS ? reached : null;
+}
+function reviewPlugin(){
+  const p = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.InAppReview;
+  return p && typeof p.requestReview === "function" ? p : null;
+}
+function maybeAskForReview(){
+  const review = reviewPlugin();
+  if (!review || daily || storeLocked()) return;
+  let asked = {};
+  try { asked = JSON.parse(localStorage.getItem(REVIEW_KEY) || "{}") || {}; } catch(e){ asked = {}; }
+  const due = reviewDue(LEVELS.filter((_, i) => !!cleared[i]).length, asked, Date.now());
+  if (!due) return;
+  for (const m of due) asked[m] = Date.now();            // a player who passed several at once is asked once
+  try { localStorage.setItem(REVIEW_KEY, JSON.stringify(asked)); } catch(e){}
+  setTimeout(() => { if (!storeLocked()) Promise.resolve().then(() => review.requestReview()).catch(() => {}); }, 1500);
+}
+function storePageUrl(){
+  const p = window.Capacitor && typeof window.Capacitor.getPlatform === "function" ? window.Capacitor.getPlatform() : "web";
+  return p === "ios" ? APP_STORE_REVIEW_URL : p === "android" ? PLAY_STORE_URL : null;
+}
+$("rate-app").hidden = !storePageUrl();
+$("rate-app").addEventListener("click", () => { const url = storePageUrl(); if (url) location.href = url; });   // the app opens store links outside itself
 function show(name){                                // screens: the castle, the wardrobe, the rules, the finale, credits
   for (const id of ["game","shop","help","credits","ftw-finale","unlock","bonus"].concat(BETA ? BETA.screens : [])) $(id).hidden = id !== name;
   window.scrollTo(0, 0);
@@ -3306,6 +3377,7 @@ async function bootGame(data){
   if(recovery&&Number.isSafeInteger(recovery.rev)&&recovery.rev>saveRev)saveRev=recovery.rev;
   const loaded=recovery&&typeof recovery.text==="string"?recovery.text:undefined;
   start(data,loaded);
+  listenForStoreChanges();
   if(recovery?.uncertain){
     toast("Some saved progress could not be read just now. Nothing will be saved until it can be checked; trying again.");
     recheckProgress(loaded??null,1);
