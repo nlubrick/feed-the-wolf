@@ -63,9 +63,22 @@ A beta app with keys uses each store's sandbox: TestFlight on iPhone, a licensed
 ## Player progress
 
 - Saves live under the key `ftw-save` at the app's address. `capacitor.config.json` pins that address; changing `server` or the app ID would orphan every saved game, and a test guards it.
-- The app also keeps a second copy of the save in native storage and puts it back if the web copy goes missing.
-- Purchases are held by the store, so the unlock and gem packs come back on a new phone through Restore Purchases.
+- A save can live in four places: the web view's copy, a second web-view copy, an IndexedDB copy and, in the app, a native copy (Capacitor Preferences). Every save carries a revision (`rev`) that goes up by one each time and is never reset. On launch all four copies are read and validated, the highest revision wins (ties: web view, native, second copy, IndexedDB), and only then are the other copies repaired and the game loaded. Saves from 1.0.0 have no revision and count as 0, so an existing 1.0.0 save is kept on update.
+- Each copy is read as found, missing, or failed (an error, or no answer within a few seconds). A failed read is never treated as missing: if any copy cannot be read after a few tries, nothing is repaired or overwritten, the game shows the newest copy it could read and saves nothing, and it keeps retrying. When every copy can be read, it either resumes saving (the loaded copy was the newest) or reloads to load the newer one. A note stays at the bottom of the screen while saving is blocked. Only storage that does not exist at all (no native plugin, no IndexedDB in the browser) counts as having no copy; Preferences must answer an explicit `{value: null}` for "no copy", and any IndexedDB open or read failure means its contents are unknown.
+- Saves with a revision must be complete (every field, right types); 1.0.0 saves keep the older check. The game never writes a save that would fail it.
+- Native writes run one at a time. Before any Apple or Google purchase/restore sheet opens, the game writes the current save to native storage and reads it back; if that fails, the sheet is not opened. iOS can restart the web view behind the sheet, and this is what brings the player back to the same spot.
+- From that checkpoint until the store answers, a cover stops every tap and key, other saves wait, store refreshes and a mini-game finishing on its own wait, and the cover is removed on every way out. If the store never answers, a Reload button appears after two minutes; reloading returns to the checkpoint.
+- Nothing is saved until the saved game has been loaded. At launch the store has not yet confirmed the full game, so the demo shows a free level; the save keeps the real level, campaign stage and Hard Mode until the store confirms, then play returns there.
+- Store calls run one at a time and are numbered; an older answer cannot replace a newer one, and within a session a gem-pack count never goes down.
+
+## Known limitations (1.0.1)
+
+These are not fixed in 1.0.1; fixing them needs accounts or a cloud save, which is a separate project.
+
+- **Anonymous RevenueCat customers.** The app does not sign players in, so RevenueCat gives each install an anonymous ID kept on the device. After uninstalling, or on a new phone, the game starts as a new customer and shows the demo until the player taps **Restore Purchases**. The full-game unlock is a non-consumable and is restored from the Apple ID / Google account. Whether earlier gem-pack (consumable) purchases are reported again for the new anonymous customer depends on RevenueCat's restore/transfer behaviour and has not been verified on a device.
+- **Progress and gem spending are local only.** Levels, stars, items bought with gems, hints used and gem spending are stored only on the device (the four copies above all live inside the app). Uninstalling deletes all of them. If pack purchases are reported again after a reinstall, the gem balance is recomputed against an empty spending record, so the player can get those gems back while having lost what they bought with them. There is no cloud save or cross-device sync.
+- A refunded gem pack still counts until the app is restarted.
 
 ## Not verified yet
 
-Written and unit-tested against RevenueCat's published interface, but never run on a device: the store bridge (`store-bridge-v1.js`) and the native save backup. The Android project generates cleanly with both plugins; the iPhone project has not been generated (needs a Mac). First sandbox purchase on each platform is the real test.
+The 1.0.1 save changes (native save copy, revisions, failed-read handling, the purchase/restore checkpoint and lock, serialized store calls) are covered by unit tests and a browser run with Capacitor Preferences and the store mocked, but have not yet run on a device. Before release, check on TestFlight: reach a level past 5, tap Restore Purchases and buy a gem pack, and confirm the level, mini-game, Hard Mode and gems are unchanged afterwards; then force-quit and relaunch, offline and online.

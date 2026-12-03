@@ -83,7 +83,10 @@ function createTester(out) {
   // The service worker caches the transformed manifest and tester icon, not the dev shell.
   const swPath=path.join(out,"service-worker.js");
   let sw=fs.readFileSync(swPath,"utf8");
-  sw=sw.replace(/const VERSION="[^"]+";/,'const VERSION="ftw-public-beta-v1";');
+  // Its own cache name, but it moves with the app's cache version so every release replaces the testers' old cache.
+  const cacheVersion=(sw.match(/const VERSION="ftw-install-(v\d+)";/)||[])[1];
+  if(!cacheVersion)throw new Error("Tester build: cannot read the service worker cache version");
+  sw=sw.replace(/const VERSION="[^"]+";/,'const VERSION="ftw-public-beta-'+cacheVersion+'";');
   sw=exactly(sw,'"./feed-the-wolf-icon.svg"','"./feed-the-wolf-icon.svg","./feed-the-wolf-beta-icon.svg","./feed-the-wolf-beta-icon.png"');
   fs.writeFileSync(swPath,sw);
   const configPath=path.join(out,"store-config.js");

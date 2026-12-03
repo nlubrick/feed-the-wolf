@@ -103,7 +103,7 @@ test("Progress reset preserves purchased gems; purchase reset preserves level pr
   assert.equal(h.store.gemsGranted(h.store.read(h.storage)),0);
   assert.equal(JSON.parse(h.saved.get("ftw-save")).li,15);
   assert.match(html,/gemUnlocked=\{\};bonusResults=\{\};legacyBonusGems=0;campaignStage=1;hints=0/);
-  assert.match(html,/gemUnlocked, bs:bonusResults, lg:legacyBonusGems, sv:2, cs:campaignStage, hints/);
+  assert.match(html,/gemUnlocked, bs:bonusResults, lg:legacyBonusGems, sv:2, cs:pos\.cs, hints/);
 });
 test("Beta tools live inside removable blocks and the release gate guards them",()=>{
   const guard=fs.readFileSync(path.join(root,"scripts","check-release.cjs"),"utf8");

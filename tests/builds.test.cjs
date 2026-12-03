@@ -123,17 +123,25 @@ test("Progress survives an app update: same storage key, same app address, and a
  assert.equal(cap.appId,"com.failureentertainment.feedthewolf");assert.equal(cap.webDir,"www");
  assert.deepEqual(cap.server,{androidScheme:"https",iosScheme:"capacitor",hostname:"localhost"},"changing the app's address would orphan every saved game");
  for(const b of [beta,prod]){const page=read(b,"index.html");assert.match(page,/localStorage\.setItem\("ftw-save", text\)/);assert.match(page,/localStorage\.getItem\("ftw-save"\)/);assert.match(page,/FTWNativeSave\.put\(text\)/);}
+ // The native copy (Capacitor Preferences) and the web view's copies are compared by revision on launch.
  const window={};vm.runInNewContext(fs.readFileSync(path.join(root,"store-bridge-v1.js"),"utf8"),{window});
  const native=new Map(),web=new Map();
  const prefs={set:async({key,value})=>{native.set(key,value);},get:async({key})=>({value:native.has(key)?native.get(key):null})};
- const storage={getItem:k=>web.has(k)?web.get(k):null,setItem:(k,v)=>web.set(k,String(v))};
- let reloads=0;const b=window.FTWStoreBridge.backup(prefs,storage,()=>reloads++);
- assert.equal(await b.restore(),false,"nothing to restore on a fresh install");
- b.put(JSON.stringify({li:42,sv:2}));await Promise.resolve();
- web.clear();                                   // the web view lost its copy
- assert.equal(await b.restore(),true);assert.equal(JSON.parse(web.get("ftw-save")).li,42);assert.equal(reloads,1);
- web.set("ftw-save",JSON.stringify({li:50}));assert.equal(await b.restore(),false,"never overwrites a save that is there");
- native.set("ftw-save","not json");web.clear();assert.equal(await b.restore(),false,"a damaged backup is ignored");
+ const b=window.FTWStoreBridge.backup(prefs);
+ const host={localStorage:{getItem:k=>web.has(k)?web.get(k):null,setItem:(k,v)=>web.set(k,String(v)),removeItem:k=>web.delete(k)},indexedDB:null};
+ vm.runInNewContext(fs.readFileSync(path.join(root,"progress-store-v1.js"),"utf8"),{window:host,console:{warn(){}}});
+ assert.equal((await host.FTWProgress.recover(b)).source,"new","nothing to restore on a fresh install");
+ const full=(li,rev)=>JSON.stringify({cleared:{},stars:{},owned:{},worn:{},gemUnlocked:{},bs:{},lg:0,sv:2,cs:li+1,hints:0,hp:{},dd:{},seen:{},li,hard:false,rev});
+ assert.equal(await b.put(full(42,3)),true);
+ web.clear();                                   // the web view lost its copies
+ let r=await host.FTWProgress.recover(b);
+ assert.equal(r.source,"native");assert.equal(JSON.parse(web.get("ftw-save")).li,42);
+ web.set("ftw-save",full(50,4));
+ r=await host.FTWProgress.recover(b);assert.equal(r.source,"primary","a newer web-view save is never replaced");
+ await new Promise(r=>setTimeout(r,5));
+ assert.equal(JSON.parse((await b.read()).text).li,50,"and the native copy is brought up to date");
+ native.set("ftw-save","not json");web.clear();
+ assert.equal((await host.FTWProgress.recover(b)).source,"new","a damaged native copy is ignored");
 });
 test("External-tester build: production code, no practice checkout, sandbox keys required",()=>{
  const ext=build("external",path.join(tmp,"external"));
@@ -161,6 +169,11 @@ test("Every app build gets a unique, increasing build number that both stores ac
  assert.match(v.versionName(),/^\d+\.\d+\.\d+$/);
  assert.equal(v.versionName({FTW_RELEASE_VERSION:"1.0.0"}),"1.0.0");
  assert.throws(()=>v.versionName({FTW_RELEASE_VERSION:"release"}));
+ const pkg=JSON.parse(fs.readFileSync(path.join(root,"package.json"),"utf8"));
+ assert.equal(v.versionName({FTW_RELEASE:"1"}),pkg.releaseVersion,"the App Store build takes package.json releaseVersion");
+ assert.equal(v.versionName({}),pkg.version,"tester builds keep package.json version");
+ const [ma,mi,pa]=pkg.releaseVersion.split(".").map(Number);
+ assert.ok(ma>1||mi>0||pa>0,"releaseVersion must be past 1.0.0, which is already on the App Store");
 });
 test("Codemagic: every workflow stamps the build number before compiling; only internal TestFlight uploads",()=>{
  const y=fs.readFileSync(path.join(root,"codemagic.yaml"),"utf8");
@@ -188,7 +201,7 @@ test("Codemagic: every workflow stamps the build number before compiling; only i
  assert.match(review,/node scripts\/build\.cjs production --www/);
  assert.match(review,/check-release\.cjs --target production --strict --platform ios/);
  assert.match(review,/revenuecat_production/);
- assert.match(review,/FTW_RELEASE_VERSION=1\.0\.0 node scripts\/set-app-version\.cjs ios/);
+ assert.match(review,/FTW_RELEASE=1 node scripts\/set-app-version\.cjs ios/);
  assert.doesNotMatch(review,/build-tester|--target external/);
  assert.match(review,/bundle_identifier: com\.failureentertainment\.feedthewolf/);
 });

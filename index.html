@@ -332,6 +332,12 @@ button.quiet.danger[aria-pressed="true"]{background:var(--lava);border-color:var
 .wrap{padding-top:34px !important}   /* keeps the badge clear of the title */
 #beta-badge{position:fixed;z-index:2147482000;top:max(4px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);pointer-events:none;font:800 10px var(--body);letter-spacing:1.5px;color:#1b1530;background:#ffd76a;border:1px solid #7a5410;border-radius:999px;padding:3px 10px;opacity:.92;white-space:nowrap}
 /*BETA-END*/
+#store-lock{position:fixed;inset:0;z-index:2000;display:grid;place-items:center;padding:24px;background:#120c24b8;touch-action:none;overscroll-behavior:contain}
+#store-lock[hidden]{display:none}
+#save-warning{position:fixed;left:50%;bottom:max(10px,env(safe-area-inset-bottom));transform:translateX(-50%);z-index:1400;max-width:92vw;padding:8px 14px;border:2px solid #efbd67;border-radius:12px;background:#3a2a12ee;color:#fff3d6;font:800 12px/1.3 var(--body);text-align:center;pointer-events:none}
+#save-warning[hidden]{display:none}
+#store-lock .store-lock-card{display:grid;gap:12px;max-width:320px;padding:18px 20px;border:2px solid #efbd67;border-radius:16px;background:#24193f;color:#fff;text-align:center;font:800 15px/1.35 var(--body)}
+#store-lock .store-lock-card p{margin:0}
 .ftw-toast{position:fixed;top:max(15px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);background:#24513f;color:#f5fff9;border:2px solid #86e5b2;border-radius:13px;box-shadow:0 8px 40px #0008;padding:13px 18px;z-index:1500;font:800 13px/1.3 var(--body);max-width:90vw;text-align:center;pointer-events:none}
 
 .ftw-store-head{text-align:center;max-width:560px;margin:0 auto}
@@ -586,6 +592,13 @@ button.quiet.danger[aria-pressed="true"]{background:var(--lava);border-color:var
    <p class="fe-credits-sub">6/10. Good enough.</p>
   </div>
  </section>
+</div>
+<!-- Shown for as long as progress cannot be saved (see bootGame and recheckProgress). -->
+<p id="save-warning" role="status" aria-live="polite" hidden></p>
+<!-- Covers the game while a purchase or restore is with the store (see lockForStore). -->
+<div id="store-lock" role="alertdialog" aria-modal="true" aria-live="polite" aria-labelledby="store-lock-text" hidden>
+ <div class="store-lock-card"><p id="store-lock-text">Waiting for the store…</p>
+  <button class="go" id="store-lock-reload" type="button" hidden>Taking too long? Reload the game</button></div>
 </div>
 
 <script>
@@ -2143,6 +2156,20 @@ function frame(ts){
 const FREE_LEVEL_COUNT = 5;
 const FULL_UNLOCK_PRODUCT_ID = "feed_the_wolf_full_unlock";
 let fullGame = false, storeBusy = false, pendingUnlockTarget = null, entitlementReturnLevel = null;
+/* Nothing may be saved until the saved game has been read and loaded (bootGame, then start). Before that the game's
+   variables hold empty defaults, and saving them would overwrite real progress. Store refreshes wait for the gate too. */
+let progressReady = false, markProgressReady = null;
+const progressGate = new Promise(resolve => { markProgressReady = () => { progressReady = true; resolve(); }; });
+/* Each save carries a revision one higher than the last; on launch the copy with the highest revision wins (progress-store-v1.js). */
+let saveRev = 0;
+/* At launch the store has not yet confirmed the full game, so the demo shows a free level. That is only a view: until the
+   store answers, the save keeps the player's real level, campaign stage and Hard Mode ({li, cs, hard}). */
+let heldPosition = null;
+/* A later check found a newer saved copy than the one loaded; the game reloads to load it and must not save meanwhile. */
+let reloadPending = false;
+/* Purchase/restore lock (see lockForStore). */
+let storeLockToken = null, deferredSave = false, storeIdleWaiters = [];
+const STORE_LOCK_RELOAD_AFTER = 120000;
 /* Beta-only test tools plug in through BETA.
    The production build contains no beta block at all, so BETA stays null there and only a store-verified purchase opens paid content. */
 let BETA = null;
@@ -2166,6 +2193,7 @@ function bonusEarnedGems(){
 function canEnterBonus(stage){return stage.number===6||hasFullAccess();}
 function finishBonusStage(stage,won){
  if(!stage||stage.type!=="bonus")return;
+ if(typeof storeLocked==="function"&&storeLocked()){storeIdle().then(()=>finishBonusStage(stage,won));return;}   // a timed mini-game ending behind the store sheet
  if(won&&hardOn){bonusResults[stage.number+"h"]="win";if(!bonusResults[stage.number])bonusResults[stage.number]="skip";}   // a Hard win also lets you move on
  else if(won)bonusResults[stage.number]="win";
  else if(!bonusResults[stage.number])bonusResults[stage.number]="skip";
@@ -2229,10 +2257,14 @@ function storeGemCredits(){
   return n+(BETA?BETA.gemCredits():0);
 }
 /* Takes the store's own count of gem packs bought. Anything not marked verified is ignored. */
+let lastStoreSeq = 0;   // the newest store answer taken so far (store-bridge-v1.js numbers them in the order they were asked)
 function acceptGemPacks(result){
   if(!result||result.verified!==true||!result.gemPacks||typeof result.gemPacks!=="object")return false;
-  const next={};
-  for(const p of CATALOG.PRODUCTS){const c=result.gemPacks[p.id];if(p.gems&&Number.isSafeInteger(c)&&c>0&&c<=10000)next[p.id]=c;}
+  // An answer older than one already taken (a status check that was on its way when a purchase finished) is ignored.
+  if(Number.isSafeInteger(result.seq)){if(result.seq<lastStoreSeq)return false;lastStoreSeq=result.seq;}
+  // Within a session a pack count only goes up, so a cached answer that predates a purchase cannot take its gems away.
+  const next=Object.assign({},nativeGemPacks);
+  for(const p of CATALOG.PRODUCTS){const c=result.gemPacks[p.id];if(p.gems&&Number.isSafeInteger(c)&&c>0&&c<=10000&&c>(next[p.id]||0))next[p.id]=c;}
   nativeGemPacks=next;
   if(result.prices&&typeof result.prices==="object")for(const p of CATALOG.PRODUCTS){const v=result.prices[p.id];if(typeof v==="string"&&v.length<24)storePrices[p.id]=v;}
   return true;
@@ -2258,12 +2290,16 @@ async function buyGemPack(id){
   const native=nativeStore(),p=CATALOG.PRODUCTS.find(q=>q.id===id&&q.gems>0);
   if(!native||!p||storeBusy)return;
   storeBusy=true;renderStore();
+  const release=lockForStore();
   try{
-    const before=storeGemCredits(),result=await native.purchase(id);
+    if(!await secureSave()){release();toast(SAVE_NOT_CONFIRMED);return;}
+    const before=storeGemCredits();
+    let result;
+    try{result=await native.purchase(id);}finally{release();}
     if(acceptGemPacks(result)&&storeGemCredits()>before){syncPrizes();save();renderWardrobe();sfx("coin");toast("+"+p.gems+" gems added. Thank you!");}
-    else toast(result&&result.cancelled?"Purchase cancelled.":"Purchase not completed. You have not been charged for gems you did not get.");
+    else toast(result&&result.cancelled?"Purchase cancelled.":"Purchase not confirmed, so no gems were added. If you were charged, please contact support.");
   }catch(e){toast("The store is unavailable. Please try again.");}
-  finally{storeBusy=false;updateStoreButtons();renderStore();}
+  finally{release();storeBusy=false;updateStoreButtons();renderStore();}
 }
 $("store-products").addEventListener("click",e=>{
   const b=e.target.closest("[data-buy]");
@@ -2355,6 +2391,7 @@ function resetTesting(kind){
   previewFull=false;
   pendingUnlockTarget=null; entitlementReturnLevel=null;
   if(kind!=="purchase"){
+    heldPosition=null;
     try{ localStorage.removeItem("ftw-save"); }catch(e){}
     if(window.FTWProgress)window.FTWProgress.clear();
     cleared={};stars={};fails={};owned={};worn={};gemUnlocked={};bonusResults={};legacyBonusGems=0;campaignStage=1;hints=0;
@@ -2437,7 +2474,7 @@ function confirmFakeCheckout(){
   }
   cancelFakeCheckout();
   syncPrizes();dressWolf();save();renderWardrobe();renderStore();renderDeveloper();updateStoreButtons();
-  if(p.id===FULL_UNLOCK_PRODUCT_ID&&pendingUnlockTarget)resumeUnlockedPlay();
+  if(p.id===FULL_UNLOCK_PRODUCT_ID&&(pendingUnlockTarget||heldPosition))resumeUnlockedPlay();
   toast(p.id===FULL_UNLOCK_PRODUCT_ID
     ?"TEST PURCHASE · Full game unlocked · Free chick and bandana added"
     :"TEST PURCHASE · "+p.gems+" gems added · No charge");
@@ -2513,6 +2550,47 @@ function updateStoreButtons(){
   else if (!storeBusy) $("unlock-status").textContent = "One verified purchase. Every level. No subscription.";
   if (BETA) BETA.decorateUnlock();
 }
+/* While a purchase or restore is with Apple or Google, nothing else may change progress: the store works from a checkpoint
+   (secureSave), and anything done after it could be lost if iOS restarts the game behind the store sheet. lockForStore()
+   covers the screen and stops every tap and key; saves from anything else wait until the lock is released; store
+   refreshes wait too. It returns release(), which is safe to call more than once and is called on every way out.
+   If the store never answers, a Reload button appears after two minutes: reloading goes back to the checkpoint. */
+function storeLocked(){ return storeLockToken !== null; }
+function storeIdle(){ return storeLocked() ? new Promise(resolve => storeIdleWaiters.push(resolve)) : Promise.resolve(); }
+function lockForStore(){
+  const token = {};
+  storeLockToken = token;
+  $("store-lock").hidden = false; $("store-lock-reload").hidden = true;
+  document.body.classList.add("store-locked");
+  token.timer = setTimeout(() => { if (storeLockToken === token) $("store-lock-reload").hidden = false; }, STORE_LOCK_RELOAD_AFTER);
+  return function release(){
+    if (storeLockToken !== token) return;
+    clearTimeout(token.timer); storeLockToken = null;
+    $("store-lock").hidden = true; $("store-lock-reload").hidden = true;
+    document.body.classList.remove("store-locked");
+    if (deferredSave){ deferredSave = false; save(); }
+    const waiting = storeIdleWaiters; storeIdleWaiters = [];
+    for (const resolve of waiting) resolve();
+  };
+}
+for (const type of ["pointerdown","pointerup","mousedown","mouseup","touchstart","touchend","click","dblclick","contextmenu","keydown","keyup","wheel","submit"]){
+  window.addEventListener(type, e => {
+    if (!storeLocked()) return;
+    if (e.target && e.target.closest && e.target.closest("#store-lock-reload")) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+  }, {capture:true, passive:false});
+}
+$("store-lock-reload").addEventListener("click", () => { try { location.reload(); } catch(e){} });
+/* Before any Apple or Google sheet opens: save, write that exact save to native storage and read it back. iOS can
+   restart the game's web view behind the sheet before the web view's own storage reaches disk. Returns false if the
+   save could not be confirmed; the store must then not be opened. */
+async function secureSave(){
+  if(!progressReady)return false;
+  const text=writeSave(),native=window.FTWNativeSave;
+  if(!text||!native||typeof native.checkpoint!=="function")return false;
+  try{return (await native.checkpoint(text))===true;}catch(e){return false;}
+}
+const SAVE_NOT_CONFIRMED="Your progress could not be saved safely, so the store was not opened. Please try again.";
 /* stay: the player chose to buy (rather than hitting a locked level), so afterwards they go back to exactly where they were. */
 function openUnlock(index,isDaily,stay){
   pendingUnlockTarget = {index:Number.isInteger(index) && index >= 0 && index < LEVELS.length ? index : Math.max(li,0),daily:!!isDaily,stay:!!stay};
@@ -2531,10 +2609,20 @@ function acceptEntitlement(result){
   if (typeof result.displayPrice === "string" && result.displayPrice.length < 48) $("unlock-price").textContent = result.displayPrice;
   dressWolf(); renderWardrobe(); updateStoreButtons(); return true;
 }
+/* Puts the player on a puzzle, then on the saved campaign stage if that is somewhere else (a mini-game, or the next stage). */
+function placeAt(index,stageNumber,replay){
+  load(index,replay,true);
+  const stage=stageNumber?window.FTWBonus.at(stageNumber):null;
+  if(stage&&stage.type==="bonus"&&canEnterBonus(stage))enterBonusStage(stage);
+  else if(stage&&stageNumber!==stageForPuzzle(index)&&hasFullAccess())goToCampaignStage(stageNumber);
+}
 function resumeUnlockedPlay(){
   if (!hasFullAccess()) return;
+  const held = heldPosition;
   const target = pendingUnlockTarget || (entitlementReturnLevel == null ? null : {index:entitlementReturnLevel,daily:false});
-  pendingUnlockTarget = null; entitlementReturnLevel = null;
+  pendingUnlockTarget = null; entitlementReturnLevel = null; heldPosition = null;
+  // The store has confirmed the game: go back to the real saved level, stage and Hard Mode that launch held for us.
+  if (held){ if(bonusController.stage)bonusController.close(); daily=false; hardOn=!!held.hard; show("game"); placeAt(held.li,held.cs); return; }
   if (target && target.stay && bonusController.stage){ enterBonusStage(bonusController.stage); return; }
   if (target){ daily = target.daily; show("game"); load(target.index,null,true); }
 }
@@ -2546,8 +2634,10 @@ function noteStore(result){
 async function refreshStoreEntitlement(){
   const native = nativeStore();
   if (!native) return;
+  await progressGate;   // pageshow can fire before the saved game is loaded
   try {
     const result = await native.status(FULL_UNLOCK_PRODUCT_ID);
+    await storeIdle();   // a purchase or restore in progress applies its own answer first
     noteStore(result);
     if (!fullGame && acceptEntitlement(result)) resumeUnlockedPlay();
   }
@@ -2560,8 +2650,11 @@ async function storeAction(action){
   storeBusy = true;
   $("unlock-status").textContent = action === "purchase" ? "Opening the store…" : "Restoring your purchase…";
   updateStoreButtons();
+  const release = lockForStore();
   try {
-    const result = await native[action](FULL_UNLOCK_PRODUCT_ID);
+    if (!await secureSave()){ release(); storeBusy=false; updateStoreButtons(); $("unlock-status").textContent = SAVE_NOT_CONFIRMED; return; }
+    let result;
+    try { result = await native[action](FULL_UNLOCK_PRODUCT_ID); } finally { release(); }
     noteStore(result);
     if (acceptEntitlement(result)){
       dressWolf();renderWardrobe();resumeUnlockedPlay();return;
@@ -2570,8 +2663,8 @@ async function storeAction(action){
     $("unlock-status").textContent = action === "restore" ?
       "No verified purchase found for this account." :
       "Purchase not completed. Your five free levels are still here.";
-  }catch(e){storeBusy=false;updateStoreButtons();$("unlock-status").textContent="The store is unavailable. Please try again.";}
-  finally{storeBusy=false;}
+  }catch(e){release();storeBusy=false;updateStoreButtons();$("unlock-status").textContent="The store is unavailable. Please try again.";}
+  finally{release();storeBusy=false;}
 }
 $("unlock-buy").addEventListener("click",()=>storeAction("purchase"));
 $("unlock-restore").addEventListener("click",()=>storeAction("restore"));
@@ -2752,6 +2845,16 @@ $("daily").addEventListener("click", () => {
 let rz = 0;
 window.addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(() => { if (!lv) return; setSize(); renderBg(); }, 120); });
 window.visualViewport?.addEventListener("resize",()=>{clearTimeout(rz);rz=setTimeout(()=>{if(!lv)return;setSize();renderBg();},120);});
+/* The board's space also changes without the window resizing: the wolf's tip box hides, a level title wraps to a
+   second line. Re-fit whenever the stage around the castle changes size, so the board never stays small. */
+let stageSeen="";
+if(window.ResizeObserver&&castle.parentElement){
+  new ResizeObserver(()=>{
+    const st=castle.parentElement,k=st.clientWidth+"x"+st.clientHeight;
+    if(!lv||$("game").hidden||k===stageSeen)return;
+    clearTimeout(rz);rz=setTimeout(()=>{if(!lv||$("game").hidden)return;setSize();renderBg();stageSeen=st.clientWidth+"x"+st.clientHeight;},60);
+  }).observe(castle.parentElement);
+}
 
 /* ---------- gems, prizes and the wardrobe ---------- */
 const THUMB = {};
@@ -2811,17 +2914,28 @@ function syncPrizes(){
   gems = Math.max(0, g + storeGemCredits() + bonusEarnedGems() - prizeGemsSpent - hints + (full ? 5 * Object.keys(dailyDone).length : 0));
   return got;
 }
+/* Returns the text it saved, or null if it saved nothing. During a purchase or restore the save waits (see lockForStore). */
 function save(){
-  // Never replace an unreadable save with empty progress before recovery.
-  if(window.FTWProgress?.blocked())return;
+  if(storeLocked()){ deferredSave=true; return null; }
+  return writeSave();
+}
+function writeSave(){
+  // Never save before the saved game is loaded, never while a copy of it could not be read (it may be newer than this),
+  // and never replace an unreadable save with empty progress.
+  if(!progressReady||reloadPending||window.FTWProgress?.blocked())return null;
   try{
-    const text=JSON.stringify({cleared, stars, owned, worn, gemUnlocked, bs:bonusResults, lg:legacyBonusGems, sv:2, cs:campaignStage, hints, hp:hintPaid, dd:dailyDone, seen, li, hard:hardOn});
+    const pos=heldPosition||{li,cs:campaignStage,hard:hardOn};
+    const text=JSON.stringify({cleared, stars, owned, worn, gemUnlocked, bs:bonusResults, lg:legacyBonusGems, sv:2, cs:pos.cs, hints, hp:hintPaid, dd:dailyDone, seen, li:pos.li, hard:!!pos.hard, rev:saveRev+1});
+    // The launch check would reject a save that is not whole; never write one.
+    if(window.FTWProgress&&!window.FTWProgress.parse(text)){console.warn("Feed the Wolf: refused to write an incomplete save");return null;}
+    saveRev+=1;
     let primarySaved=false;
     try{ localStorage.setItem("ftw-save", text); primarySaved=true; }catch(e){ console.warn("Feed the Wolf: browser progress storage is unavailable"); }
     if(window.FTWProgress)window.FTWProgress.put(text);
     if(window.FTWNativeSave)window.FTWNativeSave.put(text);
     if(!primarySaved&&!window.FTWProgress)console.warn("Feed the Wolf: no progress backup available");
-  }catch(e){console.warn("Feed the Wolf: could not serialize progress",e);}
+    return text;
+  }catch(e){console.warn("Feed the Wolf: could not serialize progress",e);return null;}
 }
 /* Every cosmetic is bought with gems, except the five location trophies, which are only ever earned. */
 function gemPrice(o){
@@ -3152,10 +3266,13 @@ document.addEventListener("visibilitychange",()=>{
  }
 });
 
-function start(data){
+/* savedText: the save bootGame chose after comparing every copy. Without it (no progress store), the web view's own copy. */
+function start(data,savedText){
   data=data||{};
   let sv={};
-  try{sv=JSON.parse(localStorage.getItem("ftw-save")||"{}")||{};}catch(e){}
+  try{sv=JSON.parse(typeof savedText==="string"?savedText:(localStorage.getItem("ftw-save")||"{}"))||{};}catch(e){}
+  if(!sv||typeof sv!=="object")sv={};
+  if(Number.isSafeInteger(sv.rev)&&sv.rev>saveRev)saveRev=sv.rev;
   const obj=v=>v&&typeof v==="object"?v:null;
   cleared=obj(sv.cleared)||obj(data.cleared)||{};stars=obj(sv.stars)||obj(data.stars)||{};
   owned=obj(sv.owned)||obj(data.owned)||{};worn=obj(sv.worn)||obj(data.worn)||{};
@@ -3167,18 +3284,20 @@ function start(data){
   const savedStage=Number.isInteger(sv.cs)&&window.FTWBonus.at(sv.cs)?sv.cs:null;
   const requested = Number.isInteger(sv.li)&&LEVELS[sv.li] ? sv.li :
     Number.isInteger(data.li)&&LEVELS[data.li] ? data.li : 0;
-  hardOn=hasFullAccess() && !!(sv.hard ?? data.hard);
+  const savedHard=!!(sv.hard ?? data.hard);
+  hardOn=hasFullAccess() && savedHard;
   for(let i=5;i<reached()-1;i+=5)seen[i]=true;
   syncPrizes();dressWolf();renderWardrobe();
   betaRefresh();
   if(requested>=FREE_LEVEL_COUNT&&!hasFullAccess())entitlementReturnLevel=requested;
   const index=hasFullAccess()?requested:Math.min(requested,FREE_LEVEL_COUNT-1);
-  load(index,index===requested?data.seq:null,true);
-  if(savedStage&&window.FTWBonus.at(savedStage)?.type==="bonus"&&canEnterBonus(window.FTWBonus.at(savedStage))){
-    enterBonusStage(window.FTWBonus.at(savedStage));
-  }else if(savedStage&&savedStage!==stageForPuzzle(index)&&hasFullAccess()){
-    goToCampaignStage(savedStage);
-  }
+  // Can the demo show the saved spot as it is? If not, hold the real one in the save until the store answers.
+  const stageNow=savedStage?window.FTWBonus.at(savedStage):null;
+  const demoKeepsStage=!stageNow||savedStage===stageForPuzzle(index)||(stageNow.type==="bonus"&&canEnterBonus(stageNow));
+  heldPosition=!hasFullAccess()&&(index!==requested||savedHard||!demoKeepsStage)
+    ?{li:requested,cs:savedStage||stageForPuzzle(requested),hard:savedHard}:null;
+  markProgressReady();
+  placeAt(index,savedStage,index===requested?data.seq:null);
   refreshStoreEntitlement();
   requestAnimationFrame(ts=>{last=ts/1000;clock=last;requestAnimationFrame(frame);});
 }
@@ -3186,10 +3305,40 @@ const hot = window.claude && window.claude.hot;
 if (hot && hot.snapshot) hot.snapshot(() => ({li:li, seq:seq, cleared:cleared, stars:stars, hard:hardOn, owned:owned, worn:worn, hints:hints}));
 async function bootGame(data){
   let recovery=null;
-  try{if(window.FTWProgress)recovery=await window.FTWProgress.recover();}catch(e){}
-  start(data);
-  if(recovery?.recovered)toast("Saved progress recovered from your browser backup.");
+  // Compare every copy of the save, the app's native copy included, and load the newest (progress-store-v1.js).
+  try{if(window.FTWProgress)recovery=await window.FTWProgress.recover(window.FTWNativeSave);}catch(e){}
+  if(recovery&&Number.isSafeInteger(recovery.rev)&&recovery.rev>saveRev)saveRev=recovery.rev;
+  const loaded=recovery&&typeof recovery.text==="string"?recovery.text:undefined;
+  start(data,loaded);
+  if(recovery?.uncertain){
+    saveWarning("Progress isn't being saved right now: some saved progress couldn't be read. Checking again…");
+    recheckProgress(loaded??null,1);
+  }
+  if(recovery?.warning)saveWarning("Saved progress can't be read. It hasn't been overwritten, and nothing new is saved. Please contact support.");
+  if(recovery?.recovered&&recovery.source!=="native")toast("Saved progress recovered from your browser backup.");
   if(recovery?.warning)toast("Browser progress is unreadable. It has not been overwritten; keep site data and contact the game developer.");
+}
+/* A copy of the save could not be read at launch, so the game shows the newest copy it could read and saves nothing.
+   Keep trying. Once every copy can be read: if the newest is the one loaded, saving resumes (with everything done since);
+   if a newer copy turns up, reload to load it. Never guesses that an unreadable copy is missing. */
+/* The note at the bottom of the screen while saving is blocked; empty text hides it. */
+function saveWarning(text){ const el=$("save-warning"); el.textContent=text||""; el.hidden=!text; }
+function recheckProgress(loaded,attempt){
+  setTimeout(async()=>{
+    let r=null;
+    try{r=await window.FTWProgress.recover(window.FTWNativeSave);}catch(e){}
+    if(!r||r.uncertain){recheckProgress(loaded,attempt+1);return;}
+    if((r.text??null)!==loaded){
+      reloadPending=true;
+      saveWarning("Newer saved progress was found. Loading it…");
+      setTimeout(()=>{try{location.reload();}catch(e){}},1200);
+      return;
+    }
+    if(Number.isSafeInteger(r.rev)&&r.rev>saveRev)saveRev=r.rev;
+    window.FTWProgress.resume();
+    saveWarning("");
+    save();
+  },Math.min(30000,1500*2**Math.min(attempt-1,5)));
 }
 if (hot && hot.ready) hot.ready(data=>{bootGame(data);}); else bootGame((hot && hot.data) || {});
 if("serviceWorker" in navigator){window.addEventListener("load",()=>navigator.serviceWorker.register("./service-worker.js").catch(()=>{}));}
