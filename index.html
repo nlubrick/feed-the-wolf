@@ -2259,6 +2259,7 @@ async function buyGemPack(id){
   if(!native||!p||storeBusy)return;
   storeBusy=true;renderStore();
   try{
+    await secureSave();
     const before=storeGemCredits(),result=await native.purchase(id);
     if(acceptGemPacks(result)&&storeGemCredits()>before){syncPrizes();save();renderWardrobe();sfx("coin");toast("+"+p.gems+" gems added. Thank you!");}
     else toast(result&&result.cancelled?"Purchase cancelled.":"Purchase not completed. You have not been charged for gems you did not get.");
@@ -2513,6 +2514,12 @@ function updateStoreButtons(){
   else if (!storeBusy) $("unlock-status").textContent = "One verified purchase. Every level. No subscription.";
   if (BETA) BETA.decorateUnlock();
 }
+/* Before any Apple or Google sheet opens: write the save to native storage and wait for it. iOS can restart the
+   game's web view behind the sheet, and the web view's own storage may not have reached disk yet. */
+async function secureSave(){
+  save();
+  try{if(window.FTWNativeSave&&window.FTWNativeSave.flush)await window.FTWNativeSave.flush();}catch(e){}
+}
 /* stay: the player chose to buy (rather than hitting a locked level), so afterwards they go back to exactly where they were. */
 function openUnlock(index,isDaily,stay){
   pendingUnlockTarget = {index:Number.isInteger(index) && index >= 0 && index < LEVELS.length ? index : Math.max(li,0),daily:!!isDaily,stay:!!stay};
@@ -2561,6 +2568,7 @@ async function storeAction(action){
   $("unlock-status").textContent = action === "purchase" ? "Opening the store…" : "Restoring your purchase…";
   updateStoreButtons();
   try {
+    await secureSave();
     const result = await native[action](FULL_UNLOCK_PRODUCT_ID);
     noteStore(result);
     if (acceptEntitlement(result)){
@@ -2752,6 +2760,16 @@ $("daily").addEventListener("click", () => {
 let rz = 0;
 window.addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(() => { if (!lv) return; setSize(); renderBg(); }, 120); });
 window.visualViewport?.addEventListener("resize",()=>{clearTimeout(rz);rz=setTimeout(()=>{if(!lv)return;setSize();renderBg();},120);});
+/* The board's space also changes without the window resizing: the wolf's tip box hides, a level title wraps to a
+   second line. Re-fit whenever the stage around the castle changes size, so the board never stays small. */
+let stageSeen="";
+if(window.ResizeObserver&&castle.parentElement){
+  new ResizeObserver(()=>{
+    const st=castle.parentElement,k=st.clientWidth+"x"+st.clientHeight;
+    if(!lv||$("game").hidden||k===stageSeen)return;
+    clearTimeout(rz);rz=setTimeout(()=>{if(!lv)return;setSize();renderBg();stageSeen=st.clientWidth+"x"+st.clientHeight;},60);
+  }).observe(castle.parentElement);
+}
 
 /* ---------- gems, prizes and the wardrobe ---------- */
 const THUMB = {};
@@ -2815,7 +2833,7 @@ function save(){
   // Never replace an unreadable save with empty progress before recovery.
   if(window.FTWProgress?.blocked())return;
   try{
-    const text=JSON.stringify({cleared, stars, owned, worn, gemUnlocked, bs:bonusResults, lg:legacyBonusGems, sv:2, cs:campaignStage, hints, hp:hintPaid, dd:dailyDone, seen, li, hard:hardOn});
+    const text=JSON.stringify({cleared, stars, owned, worn, gemUnlocked, bs:bonusResults, lg:legacyBonusGems, sv:2, cs:campaignStage, hints, hp:hintPaid, dd:dailyDone, seen, li, hard:hardOn, at:Date.now()});  // "at": the newest copy wins on launch
     let primarySaved=false;
     try{ localStorage.setItem("ftw-save", text); primarySaved=true; }catch(e){ console.warn("Feed the Wolf: browser progress storage is unavailable"); }
     if(window.FTWProgress)window.FTWProgress.put(text);
@@ -3186,7 +3204,10 @@ const hot = window.claude && window.claude.hot;
 if (hot && hot.snapshot) hot.snapshot(() => ({li:li, seq:seq, cleared:cleared, stars:stars, hard:hardOn, owned:owned, worn:worn, hints:hints}));
 async function bootGame(data){
   let recovery=null;
+  // In the app, first put back the native copy of the save if it is newer than the web view's (see store-bridge-v1.js).
+  try{if(window.FTWNativeSave&&window.FTWNativeSave.ready)await window.FTWNativeSave.ready;}catch(e){}
   try{if(window.FTWProgress)recovery=await window.FTWProgress.recover();}catch(e){}
+  window.__ftwBooted=true;
   start(data);
   if(recovery?.recovered)toast("Saved progress recovered from your browser backup.");
   if(recovery?.warning)toast("Browser progress is unreadable. It has not been overwritten; keep site data and contact the game developer.");

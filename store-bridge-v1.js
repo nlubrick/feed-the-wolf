@@ -35,18 +35,32 @@ function create(plugin,key,catalog){
   async restore(productId){await init();const r=await plugin.restorePurchases();try{await loadProducts();}catch(e){}return summary(r&&r.customerInfo,productId);}
  };
 }
-/* A second copy of the save in native app storage. Puts it back if the web view's own copy has gone missing. */
+/* A second copy of the save in native app storage. Puts it back if the web view's own copy has gone missing,
+   or if the native copy is newer. iOS can restart the web view behind an Apple purchase or restore sheet before
+   its own storage reaches disk; the native copy survives that, so the newest save (by its "at" stamp) wins. */
+function stampOf(text){try{const s=JSON.parse(text);return s&&Number.isFinite(s.at)?s.at:null;}catch(e){return null;}}
 function backup(prefs,storage,reload){
- const put=text=>{try{const p=prefs.set({key:SAVE_KEY,value:String(text)});if(p&&p.catch)p.catch(()=>{});}catch(e){}};
+ let last=Promise.resolve();
+ const put=text=>{
+  try{const p=Promise.resolve(prefs.set({key:SAVE_KEY,value:String(text)})).catch(()=>{});last=last.then(()=>p);}catch(e){}
+  return last;
+ };
+ /* Resolves once every native write so far has landed. Call before opening a store sheet. */
+ const flush=()=>last.then(()=>true,()=>false);
  const restore=async()=>{
   try{
-   if(storage.getItem(SAVE_KEY))return false;
+   const local=storage.getItem(SAVE_KEY);
    const r=await prefs.get({key:SAVE_KEY});
    if(!r||typeof r.value!=="string"||r.value.length<2)return false;
-   JSON.parse(r.value);storage.setItem(SAVE_KEY,r.value);if(reload)reload();return true;
+   JSON.parse(r.value);
+   if(local){
+    const nativeAt=stampOf(r.value),localAt=stampOf(local);
+    if(nativeAt===null||(localAt!==null&&localAt>=nativeAt))return false;   // never replace a save that is as new or newer
+   }
+   storage.setItem(SAVE_KEY,r.value);if(reload)reload();return true;
   }catch(e){return false;}
  };
- return{put,restore};
+ return{put,flush,restore};
 }
 root.FTWStoreBridge=Object.freeze({create,backup});
 const cap=root.Capacitor,plugins=cap&&cap.Plugins,platform=cap&&typeof cap.getPlatform==="function"?cap.getPlatform():"web";
@@ -56,8 +70,10 @@ if((platform==="ios"||platform==="android")&&plugins){
  if(plugins.Preferences){
   let storage=null;try{storage=root.localStorage;}catch(e){}
   if(storage){
-   const b=backup(plugins.Preferences,storage,()=>{try{if(!root.sessionStorage.getItem("ftw-restored")){root.sessionStorage.setItem("ftw-restored","1");root.location.reload();}}catch(e){}});
-   root.FTWNativeSave=b;b.restore();
+   /* The game awaits `ready` before it reads its save, so a newer native copy is in place without a reload.
+      Only if the game had already started (it should not) does a one-time reload pick it up. */
+   const b=backup(plugins.Preferences,storage,()=>{try{if(root.__ftwBooted&&!root.sessionStorage.getItem("ftw-restored")){root.sessionStorage.setItem("ftw-restored","1");root.location.reload();}}catch(e){}});
+   root.FTWNativeSave=b;b.ready=b.restore();
   }
  }
 }

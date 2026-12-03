@@ -161,6 +161,11 @@ test("Every app build gets a unique, increasing build number that both stores ac
  assert.match(v.versionName(),/^\d+\.\d+\.\d+$/);
  assert.equal(v.versionName({FTW_RELEASE_VERSION:"1.0.0"}),"1.0.0");
  assert.throws(()=>v.versionName({FTW_RELEASE_VERSION:"release"}));
+ const pkg=JSON.parse(fs.readFileSync(path.join(root,"package.json"),"utf8"));
+ assert.equal(v.versionName({FTW_RELEASE:"1"}),pkg.releaseVersion,"the App Store build takes package.json releaseVersion");
+ assert.equal(v.versionName({}),pkg.version,"tester builds keep package.json version");
+ const [ma,mi,pa]=pkg.releaseVersion.split(".").map(Number);
+ assert.ok(ma>1||mi>0||pa>0,"releaseVersion must be past 1.0.0, which is already on the App Store");
 });
 test("Codemagic: every workflow stamps the build number before compiling; only internal TestFlight uploads",()=>{
  const y=fs.readFileSync(path.join(root,"codemagic.yaml"),"utf8");
@@ -188,7 +193,7 @@ test("Codemagic: every workflow stamps the build number before compiling; only i
  assert.match(review,/node scripts\/build\.cjs production --www/);
  assert.match(review,/check-release\.cjs --target production --strict --platform ios/);
  assert.match(review,/revenuecat_production/);
- assert.match(review,/FTW_RELEASE_VERSION=1\.0\.0 node scripts\/set-app-version\.cjs ios/);
+ assert.match(review,/FTW_RELEASE=1 node scripts\/set-app-version\.cjs ios/);
  assert.doesNotMatch(review,/build-tester|--target external/);
  assert.match(review,/bundle_identifier: com\.failureentertainment\.feedthewolf/);
 });

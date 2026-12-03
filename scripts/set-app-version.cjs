@@ -16,8 +16,13 @@ function buildNumber(now=Date.now(),env=process.env){
  if(!Number.isSafeInteger(n)||n<1||n>ANDROID_MAX)throw new Error("Build number must be a whole number from 1 to "+ANDROID_MAX+", got "+(chosen||n));
  return n;
 }
+/* Tester builds use package.json "version". The App Store release workflow sets FTW_RELEASE=1 and gets
+   package.json "releaseVersion", so a patch only needs that one number bumped (1.0.1, 1.0.2, ...).
+   FTW_RELEASE_VERSION still overrides both. */
 function versionName(env=process.env){
- const v=env.FTW_RELEASE_VERSION||JSON.parse(fs.readFileSync(path.join(root,"package.json"),"utf8")).version;
+ const pkg=JSON.parse(fs.readFileSync(path.join(root,"package.json"),"utf8"));
+ if(env.FTW_RELEASE==="1"&&!env.FTW_RELEASE_VERSION&&!pkg.releaseVersion)throw new Error("package.json has no releaseVersion for the App Store build");
+ const v=env.FTW_RELEASE_VERSION||(env.FTW_RELEASE==="1"?pkg.releaseVersion:pkg.version);
  if(!/^\d+\.\d+\.\d+$/.test(v))throw new Error("package.json version must look like 1.2.3, got "+v);
  return v;
 }

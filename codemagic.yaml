@@ -219,8 +219,9 @@ workflows:
           fi
           npx cap add ios --packagemanager SPM
           npx cap sync ios
-          # Public first release is 1.0.0; internal TestFlight keeps 0.2.0.
-          FTW_RELEASE_VERSION=1.0.0 node scripts/set-app-version.cjs ios
+          # App Store version comes from package.json "releaseVersion" (bump it for every
+          # patch); internal TestFlight keeps package.json "version".
+          FTW_RELEASE=1 node scripts/set-app-version.cjs ios
       - name: Apply Apple Distribution signing profile
         script: |
           xcode-project use-profiles --project ios/App/App.xcodeproj
