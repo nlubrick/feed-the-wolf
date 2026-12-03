@@ -116,7 +116,7 @@ test("Browser integrates play, skip, saved bonus status and five-level demo",()=
  assert.match(page,/function finishBonusStage\(stage,won\)/);
  assert.match(page,/bonusResults\[stage\.number\]="skip"/);
  assert.match(page,/bonusEarnedGems\(\)/);
- assert.match(page,/bs:bonusResults, lg:legacyBonusGems, sv:2, cs:campaignStage/);
+ assert.match(page,/bs:bonusResults, lg:legacyBonusGems, sv:2, cs:pos\.cs/);
  assert.match(page,/bonusResults=obj\(sv\.bs\)/);
  assert.match(page,/stage\.number===6\|\|hasFullAccess\(\)/);
  assert.match(page,/const FREE_LEVEL_COUNT = 5/);
@@ -126,7 +126,7 @@ test("Browser integrates play, skip, saved bonus status and five-level demo",()=
 test("The PWA app shell caches each mode, music and its responsive layout",()=>{
  const sw=fs.readFileSync(path.join(root,"service-worker.js"),"utf8");
  for(const f of sources.concat("bonus-style-v1.css","bonus-themes-v1.css"))assert.ok(sw.includes(f),f+" missing from cache");
- assert.match(sw,/ftw-install-v38/);
+ assert.match(sw,/ftw-install-v39/);
  assert.match(page,/id="bonus-root"/);
 });
 

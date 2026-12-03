@@ -8,7 +8,7 @@ test("FE intro claims audio before game startup, and asks game to silence on lau
  assert.match(launcher,/window\.__feStudioIntroActive=true;\s*window\.dispatchEvent\(new Event\("failure-studio-intro-opened"\)\)/);
 });
 test("Cold start and return to foreground never resume underlying game music during FE logo",()=>{
- const source=index.slice(index.indexOf("let tunes = {}, musicOn = true;"),index.indexOf("\nfunction start(data){"));
+ const source=index.slice(index.indexOf("let tunes = {}, musicOn = true;"),index.indexOf("\nfunction start(data,savedText){"));
  assert.ok(source.startsWith("let tunes"));
  const docListeners={},winListeners={};let made=0,played=0,paused=0,bonusStopped=0;
  const fakeAudio=()=>({paused:true,loop:false,currentTime:0,play(){played++;this.paused=false;return Promise.resolve();},pause(){paused++;this.paused=true;}});

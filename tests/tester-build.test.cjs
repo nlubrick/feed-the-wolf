@@ -26,6 +26,8 @@ test("Public tester build keeps fake checkout, strips developer execution and in
   const png=fs.readFileSync(path.join(dir,"feed-the-wolf-beta-icon.png"));
   assert.equal(png.subarray(0,8).toString("hex"),"89504e470d0a1a0a");
   assert.match(fs.readFileSync(path.join(dir,"service-worker.js"),"utf8"),/feed-the-wolf-beta-icon\.svg/);
+  const sourceCache=fs.readFileSync(path.join(__dirname,"..","service-worker.js"),"utf8").match(/ftw-install-(v\d+)/)[1];
+  assert.match(fs.readFileSync(path.join(dir,"service-worker.js"),"utf8"),new RegExp('const VERSION="ftw-public-beta-'+sourceCache+'";'),"the tester cache rolls over with each release");
   assert.match(fs.readFileSync(path.join(dir,"store-config.js"),"utf8"),/"build":"tester"/);
   assert.ok(fs.existsSync(path.join(dir,"test-store-v2.js")));
 });

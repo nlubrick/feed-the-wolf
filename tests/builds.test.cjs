@@ -123,17 +123,23 @@ test("Progress survives an app update: same storage key, same app address, and a
  assert.equal(cap.appId,"com.failureentertainment.feedthewolf");assert.equal(cap.webDir,"www");
  assert.deepEqual(cap.server,{androidScheme:"https",iosScheme:"capacitor",hostname:"localhost"},"changing the app's address would orphan every saved game");
  for(const b of [beta,prod]){const page=read(b,"index.html");assert.match(page,/localStorage\.setItem\("ftw-save", text\)/);assert.match(page,/localStorage\.getItem\("ftw-save"\)/);assert.match(page,/FTWNativeSave\.put\(text\)/);}
+ // The native copy (Capacitor Preferences) and the web view's copies are compared by revision on launch.
  const window={};vm.runInNewContext(fs.readFileSync(path.join(root,"store-bridge-v1.js"),"utf8"),{window});
  const native=new Map(),web=new Map();
  const prefs={set:async({key,value})=>{native.set(key,value);},get:async({key})=>({value:native.has(key)?native.get(key):null})};
- const storage={getItem:k=>web.has(k)?web.get(k):null,setItem:(k,v)=>web.set(k,String(v))};
- let reloads=0;const b=window.FTWStoreBridge.backup(prefs,storage,()=>reloads++);
- assert.equal(await b.restore(),false,"nothing to restore on a fresh install");
- b.put(JSON.stringify({li:42,sv:2}));await Promise.resolve();
- web.clear();                                   // the web view lost its copy
- assert.equal(await b.restore(),true);assert.equal(JSON.parse(web.get("ftw-save")).li,42);assert.equal(reloads,1);
- web.set("ftw-save",JSON.stringify({li:50}));assert.equal(await b.restore(),false,"never overwrites a save that is there");
- native.set("ftw-save","not json");web.clear();assert.equal(await b.restore(),false,"a damaged backup is ignored");
+ const b=window.FTWStoreBridge.backup(prefs);
+ const host={localStorage:{getItem:k=>web.has(k)?web.get(k):null,setItem:(k,v)=>web.set(k,String(v)),removeItem:k=>web.delete(k)},indexedDB:null};
+ vm.runInNewContext(fs.readFileSync(path.join(root,"progress-store-v1.js"),"utf8"),{window:host,console:{warn(){}}});
+ assert.equal((await host.FTWProgress.recover(b)).source,"new","nothing to restore on a fresh install");
+ assert.equal(await b.put(JSON.stringify({cleared:{},li:42,sv:2,rev:3})),true);
+ web.clear();                                   // the web view lost its copies
+ let r=await host.FTWProgress.recover(b);
+ assert.equal(r.source,"native");assert.equal(JSON.parse(web.get("ftw-save")).li,42);
+ web.set("ftw-save",JSON.stringify({cleared:{},li:50,sv:2,rev:4}));
+ r=await host.FTWProgress.recover(b);assert.equal(r.source,"primary","a newer web-view save is never replaced");
+ assert.equal(JSON.parse(await b.read()).li,50,"and the native copy is brought up to date");
+ native.set("ftw-save","not json");web.clear();
+ assert.equal((await host.FTWProgress.recover(b)).source,"new","a damaged native copy is ignored");
 });
 test("External-tester build: production code, no practice checkout, sandbox keys required",()=>{
  const ext=build("external",path.join(tmp,"external"));

@@ -1,4 +1,8 @@
 /* Local progress recovery for the web beta and native shell.
+   A save can live in up to four places: the web view's own copy ("ftw-save"), a second web-view copy, an IndexedDB copy,
+   and, in the app, a native copy (store-bridge-v1.js). Every save carries a revision number ("rev") that goes up by one
+   with each save and is never reset, so on launch the copy with the highest revision is the newest, whatever the clock says.
+   Saves from 1.0.0 have no revision; they count as revision 0, and on a tie the web view's own copy wins, as it did in 1.0.0.
    The same-origin browser stores are independent of Test/real-money entitlements.
    A downloaded JSON backup is required for recovery after ALL site data is deleted. */
 (function(root){
@@ -66,19 +70,29 @@ function put(text){
  pending=pending.then(()=>writeDB(text)).catch(()=>false);
  return local;
 }
-async function recover(){
- const current=readLocal(KEY);
- if(parse(current)){put(current);return {source:"primary",recovered:false};}
- const fallback=readLocal(FALLBACK);
- if(parse(fallback)&&writeLocal(KEY,fallback)){
-  put(fallback);return {source:"local-backup",recovered:true};
+function revOf(s){return s&&Number.isSafeInteger(s.rev)&&s.rev>0?s.rev:0;}
+/* Reads all four copies, keeps the valid ones, and picks the highest revision (ties: primary, native, local backup,
+   browser backup). Only then does it repair the other copies and hand the winner to the game to load. Nothing is written
+   while the copies are being compared. */
+async function recover(native){
+ const primary=readLocal(KEY),found=[];
+ const consider=(source,text)=>{const s=parse(text);if(s)found.push({source,text,rev:revOf(s)});};
+ consider("primary",primary);
+ let nativeText=null;
+ if(native&&typeof native.read==="function"){try{nativeText=await native.read();}catch(e){nativeText=null;}consider("native",nativeText);}
+ const fallbackText=readLocal(FALLBACK);consider("local-backup",fallbackText);
+ const dbText=await readDB();consider("browser-backup",dbText);
+ if(!found.length){
+  if(primary!==null&&primary!==""){damaged=true;return {source:"damaged",recovered:false,warning:true,rev:0,text:null};}
+  return {source:"new",recovered:false,rev:0,text:null};
  }
- const dbText=await readDB();
- if(parse(dbText)&&writeLocal(KEY,dbText)){
-  put(dbText);return {source:"browser-backup",recovered:true};
- }
- if(current!==null&&current!==""){damaged=true;return {source:"damaged",recovered:false,warning:true};}
- return {source:"new",recovered:false};
+ let best=found[0];for(const c of found)if(c.rev>best.rev)best=c;
+ const top=found.reduce((m,c)=>Math.max(m,c.rev),0);
+ // Repair: every copy that is missing, damaged or older now gets the winner.
+ if(primary!==best.text&&!writeLocal(KEY,best.text))console.warn("Feed the Wolf: could not repair the primary save");
+ if(fallbackText!==best.text||dbText!==best.text)put(best.text);
+ if(native&&typeof native.put==="function"&&nativeText!==best.text){try{native.put(best.text);}catch(e){}}
+ return {source:best.source,recovered:best.source!=="primary",rev:top,text:best.text};
 }
 function blocked(){return damaged;}
 function clear(){
@@ -88,13 +102,16 @@ function clear(){
  return pending;
 }
 async function replace(text){
- if(!parse(text))throw Error("That is not a valid Feed the Wolf save.");
+ const s=parse(text);
+ if(!s)throw Error("That is not a valid Feed the Wolf save.");
+ // An imported save must outrank every copy already here, or the next launch would pick an older copy over it.
+ s.rev=Math.max(revOf(s),revOf(parse(readLocal(KEY))),revOf(parse(readLocal(FALLBACK))))+1;text=JSON.stringify(s);
  if(!writeLocal(KEY,text))throw Error("The browser could not save this file. Check private browsing or site storage settings.");
  damaged=false;put(text);await pending;
- if(root.FTWNativeSave)root.FTWNativeSave.put(text);
+ if(root.FTWNativeSave)await root.FTWNativeSave.put(text);
 }
 function current(){
  return parse(readLocal(KEY))||parse(readLocal(FALLBACK));
 }
-root.FTWProgress=Object.freeze({parse,put,recover,blocked,clear,replace,current});
+root.FTWProgress=Object.freeze({parse,revOf,put,recover,blocked,clear,replace,current});
 })(typeof window!=="undefined"?window:globalThis);
