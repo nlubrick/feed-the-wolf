@@ -334,6 +334,8 @@ button.quiet.danger[aria-pressed="true"]{background:var(--lava);border-color:var
 /*BETA-END*/
 #store-lock{position:fixed;inset:0;z-index:2000;display:grid;place-items:center;padding:24px;background:#120c24b8;touch-action:none;overscroll-behavior:contain}
 #store-lock[hidden]{display:none}
+#save-warning{position:fixed;left:50%;bottom:max(10px,env(safe-area-inset-bottom));transform:translateX(-50%);z-index:1400;max-width:92vw;padding:8px 14px;border:2px solid #efbd67;border-radius:12px;background:#3a2a12ee;color:#fff3d6;font:800 12px/1.3 var(--body);text-align:center;pointer-events:none}
+#save-warning[hidden]{display:none}
 #store-lock .store-lock-card{display:grid;gap:12px;max-width:320px;padding:18px 20px;border:2px solid #efbd67;border-radius:16px;background:#24193f;color:#fff;text-align:center;font:800 15px/1.35 var(--body)}
 #store-lock .store-lock-card p{margin:0}
 .ftw-toast{position:fixed;top:max(15px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);background:#24513f;color:#f5fff9;border:2px solid #86e5b2;border-radius:13px;box-shadow:0 8px 40px #0008;padding:13px 18px;z-index:1500;font:800 13px/1.3 var(--body);max-width:90vw;text-align:center;pointer-events:none}
@@ -591,6 +593,8 @@ button.quiet.danger[aria-pressed="true"]{background:var(--lava);border-color:var
   </div>
  </section>
 </div>
+<!-- Shown for as long as progress cannot be saved (see bootGame and recheckProgress). -->
+<p id="save-warning" role="status" aria-live="polite" hidden></p>
 <!-- Covers the game while a purchase or restore is with the store (see lockForStore). -->
 <div id="store-lock" role="alertdialog" aria-modal="true" aria-live="polite" aria-labelledby="store-lock-text" hidden>
  <div class="store-lock-card"><p id="store-lock-text">Waiting for the store…</p>
@@ -3307,15 +3311,18 @@ async function bootGame(data){
   const loaded=recovery&&typeof recovery.text==="string"?recovery.text:undefined;
   start(data,loaded);
   if(recovery?.uncertain){
-    toast("Some saved progress could not be read just now. Nothing will be saved until it can be checked; trying again.");
+    saveWarning("Progress isn't being saved right now: some saved progress couldn't be read. Checking again…");
     recheckProgress(loaded??null,1);
   }
+  if(recovery?.warning)saveWarning("Saved progress can't be read. It hasn't been overwritten, and nothing new is saved. Please contact support.");
   if(recovery?.recovered&&recovery.source!=="native")toast("Saved progress recovered from your browser backup.");
   if(recovery?.warning)toast("Browser progress is unreadable. It has not been overwritten; keep site data and contact the game developer.");
 }
 /* A copy of the save could not be read at launch, so the game shows the newest copy it could read and saves nothing.
    Keep trying. Once every copy can be read: if the newest is the one loaded, saving resumes (with everything done since);
    if a newer copy turns up, reload to load it. Never guesses that an unreadable copy is missing. */
+/* The note at the bottom of the screen while saving is blocked; empty text hides it. */
+function saveWarning(text){ const el=$("save-warning"); el.textContent=text||""; el.hidden=!text; }
 function recheckProgress(loaded,attempt){
   setTimeout(async()=>{
     let r=null;
@@ -3323,12 +3330,13 @@ function recheckProgress(loaded,attempt){
     if(!r||r.uncertain){recheckProgress(loaded,attempt+1);return;}
     if((r.text??null)!==loaded){
       reloadPending=true;
-      toast("Newer saved progress was found. Loading it…");
+      saveWarning("Newer saved progress was found. Loading it…");
       setTimeout(()=>{try{location.reload();}catch(e){}},1200);
       return;
     }
     if(Number.isSafeInteger(r.rev)&&r.rev>saveRev)saveRev=r.rev;
     window.FTWProgress.resume();
+    saveWarning("");
     save();
   },Math.min(30000,1500*2**Math.min(attempt-1,5)));
 }

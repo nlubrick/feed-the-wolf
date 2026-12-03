@@ -73,9 +73,11 @@ function backup(prefs){
     A failed read is never reported as missing. Waits for writes already queued, but does not hold up later writes. */
  function read(){
   return tail.then(()=>prefs.get({key:SAVE_KEY})).then(r=>{
-   if(!r||typeof r!=="object")return{status:"error",reason:"bad answer"};
+   // Preferences answers {value: string} or, for no copy, {value: null} (iOS, Android and web alike). Only that
+   // explicit null means missing; an empty object, undefined or anything else is a failed read.
+   if(!r||typeof r!=="object"||!Object.prototype.hasOwnProperty.call(r,"value"))return{status:"error",reason:"bad answer"};
    if(typeof r.value==="string")return{status:"ok",text:r.value};
-   if(r.value===null||r.value===undefined)return{status:"missing"};
+   if(r.value===null)return{status:"missing"};
    return{status:"error",reason:"bad answer"};
   },e=>({status:"error",reason:String(e&&e.message||e)}));
  }
