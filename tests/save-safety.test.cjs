@@ -16,6 +16,13 @@ const settle=async()=>{for(let i=0;i<20;i++)await tick();};
 /* Waits for a store flow, but no longer than `ms`: if a regression sends the request to the (never answering) test store,
    the test fails on its assertions instead of hanging. */
 const within=(p,ms=50)=>Promise.race([p,tick(ms)]);
+/* The code under test waits seconds in places (read timeouts, retries, the lock's Reload button). Here every wait is cut
+   to at most 20 ms, so the same paths run quickly. */
+let timersStopped=false;
+const fastTimeout=(f,ms)=>timersStopped?null:setTimeout(f,Math.min(ms||0,20));
+// A failing test can leave a game retrying in the background; stop every game's timers when the file is done, so a
+// regression shows up as a failure instead of a test run that never ends.
+test.after(()=>{timersStopped=true;});
 
 /* ---------- stand-ins ---------- */
 function webStorage(seed={}){
@@ -37,7 +44,13 @@ function preferences(opts={}){
         data.set(key,prefs.corrupt?value.slice(0,-1):value);log.push(["end",value]);resolve();
       },wait));
     },
-    async get({key}){return{value:data.has(key)?data.get(key):null};}
+    failGets:opts.failGets||0,hangGets:!!opts.hangGets,gets:0,
+    get({key}){
+      prefs.gets++;
+      if(prefs.hangGets)return new Promise(()=>{});                       // never answers
+      if(prefs.failGets>0){prefs.failGets--;return Promise.reject(new Error("Preferences unavailable"));}
+      return Promise.resolve({value:data.has(key)?data.get(key):null});
+    }
   };
   return prefs;
 }
@@ -46,14 +59,43 @@ function loadBridge(){
   vm.runInNewContext(read("store-catalog-v1.js")+read("store-bridge-v1.js"),{window});
   return window;
 }
-function loadProgress(local,indexedDB=null){
-  const host={localStorage:local,indexedDB};
-  vm.runInNewContext(read("progress-store-v1.js"),{window:host,console:{warn(){}}});
+function loadProgress(local,indexedDB=null,extra={}){
+  const host=Object.assign({localStorage:local,indexedDB},extra);
+  vm.runInNewContext(read("progress-store-v1.js"),{window:host,console:{warn(){}},setTimeout:fastTimeout,clearTimeout});
   return host.FTWProgress;
+}
+/* A small IndexedDB: one database, one object store, asynchronous like the real one. Opens, reads and writes can be made
+   to fail (`failOpen`, `failGet`, `failPut` count down) or never answer (`hangGet`). */
+function fakeIndexedDB(){
+  const st={data:new Map(),created:false,failOpen:0,failGet:0,failPut:0,hangGet:false,opens:0,gets:0,puts:0};
+  const soon=f=>setTimeout(f,1);
+  const db={
+    objectStoreNames:{contains:()=>st.created},createObjectStore(){st.created=true;},close(){},
+    transaction(){
+      const tx={};
+      const store={
+        get(k){const r={};st.gets++;soon(()=>{
+          if(st.hangGet)return;
+          if(st.failGet>0){st.failGet--;r.error=new Error("read failed");if(r.onerror)r.onerror();if(tx.onabort)tx.onabort();return;}
+          r.result=st.data.get(k);if(r.onsuccess)r.onsuccess();if(tx.oncomplete)tx.oncomplete();});return r;},
+        put(v,k){st.puts++;soon(()=>{
+          if(st.failPut>0){st.failPut--;if(tx.onerror)tx.onerror();return;}
+          st.data.set(k,v);if(tx.oncomplete)tx.oncomplete();});},
+        delete(k){soon(()=>{st.data.delete(k);if(tx.oncomplete)tx.oncomplete();});}
+      };
+      tx.objectStore=()=>store;return tx;
+    }
+  };
+  return{st,open(){const req={};st.opens++;soon(()=>{
+    if(st.failOpen>0){st.failOpen--;if(req.onerror)req.onerror();return;}
+    req.result=db;if(!st.created&&req.onupgradeneeded)req.onupgradeneeded();if(req.onsuccess)req.onsuccess();});return req;}};
 }
 const BONUS=(()=>{const w={};vm.runInNewContext(read("bonus-levels-v1.js"),{window:w});return w.FTWBonus;})();
 const stageOf=li=>BONUS.puzzleStage(li).number;
-const saveText=(li,rev,extra={})=>JSON.stringify(Object.assign({cleared:{0:true},li,sv:2,cs:stageOf(li)},rev==null?{}:{rev},extra));
+/* A save as the game writes it (1.0.1: every field, plus rev). With rev null, a 1.0.0-style save without one. */
+const saveText=(li,rev,extra={})=>JSON.stringify(Object.assign(
+  {cleared:{0:true},stars:{},owned:{wolf:true},worn:{},gemUnlocked:{},bs:{},lg:0,sv:2,cs:stageOf(li),hints:0,hp:{},dd:{},seen:{},li,hard:false},
+  rev==null?{}:{rev},extra));
 
 /* ---------- the game's own functions, lifted out of index.html ---------- */
 /* Returns the source of `function name(...){...}` (or `async function`), matching braces outside strings and comments. */
@@ -83,21 +125,24 @@ const GAME=[
   between("let lastStoreSeq","\n"),
   ...["ownsFullGame","hasFullAccess","stageForPuzzle","canEnterBonus","canPlay","nativeStore","storeGemCredits",
       "acceptGemPacks","noteStore","acceptEntitlement","placeAt","resumeUnlockedPlay","refreshStoreEntitlement",
-      "storeAction","buyGemPack","secureSave","save","start","bootGame"].map(fn),
+      "storeAction","buyGemPack","secureSave","save","writeSave","start","bootGame","recheckProgress",
+      "storeLocked","storeIdle","lockForStore","finishBonusStage"].map(fn),
   between("const SAVE_NOT_CONFIRMED","\n")
 ].join("\n");
 assert.match(GAME,/let lastStoreSeq = 0;/);
 
 /* A game with everything except the functions above stubbed. `seed`: the four save copies. `store`: the native store. */
-function game({local=webStorage(),prefs=null,store=null}={}){
-  const window={localStorage:local,indexedDB:null};
+function game({local=webStorage(),prefs=null,store=null,idb=null}={}){
+  const window={localStorage:local,indexedDB:idb};
   vm.runInNewContext(read("store-catalog-v1.js")+read("bonus-levels-v1.js")+read("store-bridge-v1.js"),{window});
   if(prefs)window.FTWNativeSave=window.FTWStoreBridge.backup(prefs);
   if(store)window.FeedTheWolfStore=store;
-  vm.runInNewContext(read("progress-store-v1.js"),{window,console:{warn(){}}});
-  const events=[],els={};
-  const ctx={window,localStorage:local,console:{warn(){}},events,setTimeout,
-    $:id=>els[id]||(els[id]={id,textContent:"",hidden:false,disabled:false}),els};
+  vm.runInNewContext(read("progress-store-v1.js"),{window,console:{warn(){}},setTimeout:fastTimeout,clearTimeout});
+  const events=[],els={},page={reloads:0,bodyClasses:new Set()};
+  const ctx={window,localStorage:local,console:{warn(){}},events,setTimeout:fastTimeout,clearTimeout,
+    location:{reload(){page.reloads++;events.push(["reload"]);}},
+    document:{body:{classList:{add:c=>page.bodyClasses.add(c),remove:c=>page.bodyClasses.delete(c)}}},
+    $:id=>els[id]||(els[id]={id,textContent:"",hidden:id==="store-lock"||id==="store-lock-reload",disabled:false}),els};
   const stubs=`
     var li=0,campaignStage=1,hardOn=false,daily=false,cleared={},stars={},owned={},worn={},gemUnlocked={},bonusResults={},
         legacyBonusGems=0,hints=0,hintPaid={},dailyDone={},seen={},fails={},gems=0,
@@ -122,9 +167,10 @@ function game({local=webStorage(),prefs=null,store=null}={}){
   `;
   vm.runInNewContext(stubs+GAME+`
     this.api={save,secureSave,start,bootGame,storeAction,buyGemPack,refreshStoreEntitlement,acceptGemPacks,storeGemCredits,
-      get:()=>({li,campaignStage,hardOn,fullGame,progressReady,heldPosition,saveRev,nativeGemPacks,gems}),
-      set:o=>{if("li" in o)li=o.li;if("fullGame" in o)fullGame=o.fullGame;if("hardOn" in o)hardOn=o.hardOn;}};`,ctx);
-  return Object.assign(ctx.api,{events,els,local,window});
+      storeLocked,lockForStore,finishBonusStage,
+      get:()=>({li,campaignStage,hardOn,fullGame,progressReady,heldPosition,saveRev,nativeGemPacks,gems,reloadPending,owned,bonusResults}),
+      set:o=>{if("li" in o)li=o.li;if("fullGame" in o)fullGame=o.fullGame;if("hardOn" in o)hardOn=o.hardOn;if("owned" in o)owned=o.owned;}};`,ctx);
+  return Object.assign(ctx.api,{events,els,local,window,page,locked:()=>!ctx.$("store-lock").hidden});
 }
 /* A native store that answers only when told to (resolve), so tests can control the order of answers. */
 function controlledStore(){
@@ -389,4 +435,223 @@ test("The board re-fits when the space around it changes, and only while the gam
   assert.deepEqual(calls,[],"no re-fit while the game screen is hidden");
   game.hidden=false;observed();timers.pop()();
   assert.deepEqual(calls,["fit"]);
+});
+
+/* ======================================================================================================================
+   Re-audit of e91426f
+   ====================================================================================================================== */
+const rev=t=>JSON.parse(t).rev;
+const ENTITLED=(seq)=>({productId:FULL,seq,verified:true,entitled:true,gemPacks:{},prices:{}});
+
+/* ================= Blocker 1: a copy that cannot be read is not a missing copy ================= */
+test("Native read fails at launch: nothing is overwritten, nothing saves, and the newer copy loads once it can be read",async()=>{
+  // The audit's case: web view at revision 10 (Level 1), native at revision 20 (Level 8 + Frog), Preferences.get failing.
+  const prefs=preferences();prefs.data.set("ftw-save",saveText(7,20,{owned:{wolf:true,frog:true}}));
+  prefs.failGets=1e9;
+  const primary=saveText(0,10),local=webStorage({"ftw-save":primary,"ftw-save-backup-v1":primary});
+  const g=game({local,prefs,store:controlledStore()});g.set({fullGame:true});
+  await g.bootGame({});
+  assert.equal(g.get().li,0,"shows the newest copy it could read");
+  assert.equal(rev(prefs.data.get("ftw-save")),20,"the native copy is not overwritten");
+  assert.equal(local.getItem("ftw-save"),primary,"nor is anything else");
+  assert.ok(prefs.log.length===0,"no native write at all");
+  assert.equal(g.save(),null,"saving is blocked");
+  assert.equal(await g.secureSave(),false,"so is any purchase or restore");
+  assert.ok(g.events.some(e=>e[0]==="toast"&&/could not be read/.test(e[1])));
+  await tick(120);                                         // retries keep failing: still nothing written
+  assert.equal(rev(prefs.data.get("ftw-save")),20);assert.equal(local.getItem("ftw-save"),primary);assert.equal(g.page.reloads,0);
+  prefs.failGets=0;                                        // native storage answers again
+  await tick(150);
+  assert.equal(g.page.reloads,1,"the game reloads to load the newer copy");
+  assert.equal(g.get().reloadPending,true);assert.equal(g.save(),null,"and saves nothing before it does");
+  assert.equal(rev(prefs.data.get("ftw-save")),20);
+  assert.equal(rev(local.getItem("ftw-save")),20,"the web copy was repaired from the newest one");
+  const after=game({local,prefs});after.set({fullGame:true});              // the reload
+  await after.bootGame({});
+  assert.equal(after.get().li,7);assert.equal(after.get().owned.frog,true);
+  assert.ok(after.get().saveRev>20);
+});
+test("A native read that never answers times out as a failure, never as missing",async()=>{
+  const prefs=preferences();prefs.data.set("ftw-save",saveText(7,20));prefs.hangGets=true;
+  const local=webStorage({"ftw-save":saveText(0,10)});
+  const progress=loadProgress(local,null);
+  const native=loadBridge().FTWStoreBridge.backup(prefs);
+  const r=await progress.recover(native,{attempts:2,timeout:10,retryDelay:1});
+  assert.equal(r.uncertain,true);assert.deepEqual([...r.failed],["native"]);
+  assert.equal(progress.blocked(),true);
+  assert.equal(rev(prefs.data.get("ftw-save")),20);assert.equal(rev(local.getItem("ftw-save")),10);
+  prefs.hangGets=false;
+  const again=await progress.recover(native);
+  assert.equal(again.uncertain,undefined);assert.equal(again.source,"native");assert.equal(rev(local.getItem("ftw-save")),20);
+  assert.equal(progress.blocked(),true,"saving stays blocked until the game has dealt with the newer copy");
+  progress.resume();assert.equal(progress.blocked(),false);
+});
+test("When the retry finds the copy already loaded is the newest, saving resumes with everything done since",async()=>{
+  const prefs=preferences();prefs.data.set("ftw-save",saveText(2,5));prefs.failGets=1e9;
+  const local=webStorage({"ftw-save":saveText(3,9)});
+  const g=game({local,prefs});g.set({fullGame:true});
+  await g.bootGame({});
+  assert.equal(g.save(),null);
+  g.set({li:3,owned:{wolf:true,fox:true}});               // played on while saving was blocked
+  prefs.failGets=0;await tick(150);
+  assert.equal(g.page.reloads,0);
+  const saved=JSON.parse(local.getItem("ftw-save"));
+  assert.equal(saved.owned.fox,true,"the blocked progress is saved now");assert.ok(saved.rev>9);
+  await tick(20);assert.equal(JSON.parse(prefs.data.get("ftw-save")).owned.fox,true);
+});
+test("IndexedDB read failure: same protection, no overwrite until it can be read",async()=>{
+  const idb=fakeIndexedDB();idb.st.created=true;idb.st.data.set("latest",saveText(7,20,{owned:{wolf:true,frog:true}}));
+  idb.st.failGet=1e9;
+  const primary=saveText(0,10),local=webStorage({"ftw-save":primary,"ftw-save-idb-v1":"1"});
+  const g=game({local,idb});g.set({fullGame:true});
+  await g.bootGame({});
+  assert.equal(g.get().li,0);assert.equal(g.save(),null);
+  assert.equal(rev(idb.st.data.get("latest")),20,"the IndexedDB copy is not overwritten");
+  assert.equal(local.getItem("ftw-save"),primary);assert.equal(idb.st.puts,0);
+  idb.st.failGet=0;await tick(150);
+  assert.equal(g.page.reloads,1);
+  const after=game({local,idb});after.set({fullGame:true});await after.bootGame({});
+  assert.equal(after.get().li,7);assert.equal(after.get().owned.frog,true);
+});
+test("IndexedDB that cannot be opened after it has held a save blocks saving; one that never worked does not",async()=>{
+  const used=fakeIndexedDB();used.st.failOpen=1e9;
+  const r1=await loadProgress(webStorage({"ftw-save":saveText(1,4),"ftw-save-idb-v1":"1"}),used).recover(null,{attempts:2,retryDelay:1});
+  assert.equal(r1.uncertain,true);assert.deepEqual([...r1.failed],["browser-backup"]);
+  const never=fakeIndexedDB();never.st.failOpen=1e9;
+  const local=webStorage({"ftw-save":saveText(1,4)});
+  const g=game({local,idb:never});g.set({fullGame:true});
+  await g.bootGame({});
+  assert.ok(rev(local.getItem("ftw-save"))>4,"this browser never kept an IndexedDB copy, so play saves normally");
+});
+test("A real comparison of all four copies, IndexedDB included: the highest revision wins and every copy is repaired",async()=>{
+  const idb=fakeIndexedDB();idb.st.created=true;idb.st.data.set("latest",saveText(9,25,{owned:{wolf:true,owl:true}}));
+  const prefs=preferences();prefs.data.set("ftw-save",saveText(8,20));
+  const local=webStorage({"ftw-save":saveText(6,10),"ftw-save-backup-v1":saveText(7,15),"ftw-save-idb-v1":"1"});
+  const g=game({local,prefs,idb});g.set({fullGame:true});
+  await g.bootGame({});
+  assert.equal(g.get().li,9);assert.equal(g.get().owned.owl,true);
+  await tick(30);
+  const newest=g.get().saveRev;assert.ok(newest>25);
+  for(const [where,text] of [["primary",local.getItem("ftw-save")],["second copy",local.getItem("ftw-save-backup-v1")],
+    ["native",prefs.data.get("ftw-save")],["IndexedDB",idb.st.data.get("latest")]]){
+    assert.equal(JSON.parse(text).li,9,where+" holds the winner");assert.equal(rev(text),newest,where+" is up to date");
+  }
+});
+
+/* ================= Blocker 2: nothing changes progress while a purchase or restore is with the store ================= */
+test("During a purchase nothing else can change saved progress; the change is saved after the store answers",async()=>{
+  const store=controlledStore(),prefs=preferences(),local=webStorage({"ftw-save":saveText(6,30)});
+  const g=game({local,prefs,store});g.set({fullGame:true});
+  await g.bootGame({});
+  store.pending.shift().resolve(ENTITLED(1));await settle();
+  const buying=g.buyGemPack("ftw_gems_50");await settle();
+  assert.ok(store.calls.includes("purchase"));
+  assert.equal(g.locked(),true,"the screen is covered");assert.ok(g.page.bodyClasses.has("store-locked"));
+  const checkpoint=local.getItem("ftw-save");
+  assert.equal(prefs.data.get("ftw-save"),checkpoint,"the checkpoint is what native storage holds");
+  g.set({owned:{wolf:true,frog:true},li:7});              // e.g. a timer or a stray call tries to change progress
+  assert.equal(g.save(),null);
+  await tick(20);
+  assert.equal(local.getItem("ftw-save"),checkpoint,"nothing past the checkpoint is written");
+  assert.equal(prefs.data.get("ftw-save"),checkpoint);
+  store.pending.find(p=>p.kind==="purchase").resolve({productId:"ftw_gems_50",seq:2,verified:true,entitled:false,gemPacks:{ftw_gems_50:1},prices:{}});
+  await buying;
+  assert.equal(g.locked(),false);assert.equal(g.storeLocked(),false);assert.ok(!g.page.bodyClasses.has("store-locked"));
+  const after=JSON.parse(local.getItem("ftw-save"));
+  assert.equal(after.owned.frog,true);assert.ok(after.rev>rev(checkpoint));
+});
+test("The lock is released on every way out of a purchase or restore",async()=>{
+  const outcomes={
+    "save not confirmed":(g,store,prefs)=>{prefs.failSets=99;},
+    "store error":(g,store)=>{store.next=p=>p.reject(new Error("network"));},
+    "cancelled":(g,store)=>{store.next=p=>p.resolve({productId:p.productId,seq:5,verified:false,entitled:false,cancelled:true});},
+    "not owned":(g,store)=>{store.next=p=>p.resolve({productId:p.productId,seq:5,verified:true,entitled:false,gemPacks:{},prices:{}});},
+    "success":(g,store)=>{store.next=p=>p.resolve(p.productId===FULL?ENTITLED(5):{productId:p.productId,seq:5,verified:true,entitled:false,gemPacks:{[p.productId]:1},prices:{}});}
+  };
+  for(const [name,setup] of Object.entries(outcomes)){
+    for(const flow of [g=>g.storeAction("purchase"),g=>g.storeAction("restore"),g=>g.buyGemPack("ftw_gems_150")]){
+      const store=controlledStore(),prefs=preferences(),g=game({local:webStorage({"ftw-save":saveText(3,5)}),prefs,store});
+      await g.bootGame({});await settle();
+      setup(g,store,prefs);
+      const running=flow(g);await settle();
+      const asked=store.pending.find(p=>p.kind!=="status");
+      if(asked&&store.next)store.next(asked);
+      await within(running,200);
+      assert.equal(g.storeLocked(),false,name+": lock released");
+      assert.equal(g.els["store-lock"].hidden,true,name+": cover hidden");
+      assert.ok(!g.page.bodyClasses.has("store-locked"),name);
+    }
+  }
+});
+test("Taps, clicks and keys are stopped while the store lock is on (except its Reload button)",()=>{
+  const block=between('for (const type of ["pointerdown"','$("store-lock-reload").addEventListener');
+  const listeners=[];let locked=false;
+  vm.runInNewContext(block,{window:{addEventListener:(type,fn,opts)=>listeners.push({type,fn,opts})},storeLocked:()=>locked});
+  const types=listeners.map(l=>l.type);
+  for(const t of ["pointerdown","touchstart","click","keydown","submit"])assert.ok(types.includes(t),t+" is covered");
+  assert.ok(listeners.every(l=>l.opts&&l.opts.capture===true),"stopped before any game handler sees them");
+  const fire=(type,onReload=false)=>{
+    const e={type,target:{closest:sel=>onReload&&sel==="#store-lock-reload"?{}:null},stopped:0,prevented:0,
+      stopImmediatePropagation(){this.stopped++;},preventDefault(){this.prevented++;}};
+    for(const l of listeners)if(l.type===type)l.fn(e);return e;
+  };
+  assert.equal(fire("click").stopped,0,"not locked: untouched");
+  locked=true;
+  for(const t of ["pointerdown","click","keydown","touchend"]){const e=fire(t);assert.ok(e.stopped&&e.prevented,t+" stopped");}
+  assert.equal(fire("click",true).stopped,0,"the Reload button still works");
+});
+test("A store refresh that answers during a purchase is applied only after the purchase finishes",async()=>{
+  const store=controlledStore(),prefs=preferences();
+  const local=webStorage({"ftw-save":saveText(44,12,{cs:50,hard:true})});
+  const g=game({local,prefs,store});
+  await g.bootGame({});await settle();
+  assert.equal(g.get().li,4);
+  const status=store.pending.find(p=>p.kind==="status");
+  const buying=g.storeAction("purchase");await settle();
+  const loadsBefore=g.events.filter(e=>e[0]==="load").length;
+  status.resolve(ENTITLED(1));await settle();             // the launch check answers while the store sheet is up
+  assert.equal(g.events.filter(e=>e[0]==="load").length,loadsBefore,"no navigation while locked");
+  assert.equal(g.get().li,4);assert.equal(g.get().fullGame,false);
+  store.pending.find(p=>p.kind==="purchase").resolve(ENTITLED(2));
+  await buying;await settle();
+  assert.equal(g.storeLocked(),false);
+  assert.equal(g.get().li,44);assert.equal(g.get().campaignStage,50);assert.equal(g.get().hardOn,true);
+});
+test("A timed mini-game that ends behind the store sheet is finished only after the store answers",async()=>{
+  const g=game({local:webStorage({"ftw-save":saveText(44,12)}),prefs:preferences()});g.set({fullGame:true});
+  await g.bootGame({});
+  const release=g.lockForStore();
+  g.finishBonusStage(BONUS.at(50),true);await settle();
+  assert.equal(g.get().bonusResults[50],undefined,"nothing changes while locked");
+  release();release();                                     // releasing twice is harmless
+  await settle();
+  assert.equal(g.get().bonusResults[50],"win");
+});
+
+/* ================= Validation and import ================= */
+test("Saves with a revision must be whole; 1.0.0 saves keep the older check",()=>{
+  const p=loadProgress(webStorage());
+  assert.ok(p.parse(saveText(5,3)));
+  assert.ok(p.parse(JSON.stringify({cleared:{},li:5})),"a minimal 1.0.0 save still loads");
+  const bad={"rev 0":{rev:0},"rev as text":{rev:"20"},"fractional rev":{rev:1.5},"level 101":{li:100},"no stars":{stars:undefined},
+    "owned as array":{owned:[]},"hard as text":{hard:"yes"},"stage 0":{cs:0},"negative hints":{hints:-1},"not sv 2":{sv:1}};
+  for(const [name,change] of Object.entries(bad)){
+    const s=JSON.parse(saveText(5,3));Object.assign(s,change);for(const k in change)if(change[k]===undefined)delete s[k];
+    assert.equal(p.parse(JSON.stringify(s)),null,name+" is rejected");
+  }
+});
+test("Importing a save outranks all four copies, and refuses if one cannot be read",async()=>{
+  const idb=fakeIndexedDB();idb.st.created=true;idb.st.data.set("latest",saveText(2,40));
+  const prefs=preferences();prefs.data.set("ftw-save",saveText(2,30));
+  const native=loadBridge().FTWStoreBridge.backup(prefs);
+  const local=webStorage({"ftw-save":saveText(2,10),"ftw-save-backup-v1":saveText(2,12),"ftw-save-idb-v1":"1"});
+  const p=loadProgress(local,idb,{FTWNativeSave:native});
+  await p.replace(saveText(9,5));
+  assert.equal(rev(local.getItem("ftw-save")),41);assert.equal(JSON.parse(local.getItem("ftw-save")).li,9);
+  assert.equal(rev(prefs.data.get("ftw-save")),41);
+  await tick(20);assert.equal(rev(idb.st.data.get("latest")),41);
+  prefs.failGets=1;
+  const before=local.getItem("ftw-save");
+  await assert.rejects(()=>p.replace(saveText(3,1)),/could not be checked/);
+  assert.equal(local.getItem("ftw-save"),before,"nothing written");
 });

@@ -131,13 +131,15 @@ test("Progress survives an app update: same storage key, same app address, and a
  const host={localStorage:{getItem:k=>web.has(k)?web.get(k):null,setItem:(k,v)=>web.set(k,String(v)),removeItem:k=>web.delete(k)},indexedDB:null};
  vm.runInNewContext(fs.readFileSync(path.join(root,"progress-store-v1.js"),"utf8"),{window:host,console:{warn(){}}});
  assert.equal((await host.FTWProgress.recover(b)).source,"new","nothing to restore on a fresh install");
- assert.equal(await b.put(JSON.stringify({cleared:{},li:42,sv:2,rev:3})),true);
+ const full=(li,rev)=>JSON.stringify({cleared:{},stars:{},owned:{},worn:{},gemUnlocked:{},bs:{},lg:0,sv:2,cs:li+1,hints:0,hp:{},dd:{},seen:{},li,hard:false,rev});
+ assert.equal(await b.put(full(42,3)),true);
  web.clear();                                   // the web view lost its copies
  let r=await host.FTWProgress.recover(b);
  assert.equal(r.source,"native");assert.equal(JSON.parse(web.get("ftw-save")).li,42);
- web.set("ftw-save",JSON.stringify({cleared:{},li:50,sv:2,rev:4}));
+ web.set("ftw-save",full(50,4));
  r=await host.FTWProgress.recover(b);assert.equal(r.source,"primary","a newer web-view save is never replaced");
- assert.equal(JSON.parse(await b.read()).li,50,"and the native copy is brought up to date");
+ await new Promise(r=>setTimeout(r,5));
+ assert.equal(JSON.parse((await b.read()).text).li,50,"and the native copy is brought up to date");
  native.set("ftw-save","not json");web.clear();
  assert.equal((await host.FTWProgress.recover(b)).source,"new","a damaged native copy is ignored");
 });

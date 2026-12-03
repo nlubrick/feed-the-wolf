@@ -69,9 +69,15 @@ function backup(prefs){
   }).then(ok=>ok===true,()=>false);
   newest=out;return out;
  }
- /* The native copy as stored, or null. Waits for any writes already queued. */
+ /* The native copy: {status:"ok",text}, {status:"missing"} (definitely no copy) or {status:"error"} (could not be read).
+    A failed read is never reported as missing. Waits for writes already queued, but does not hold up later writes. */
  function read(){
-  return serial(async()=>{const r=await prefs.get({key:SAVE_KEY});return r&&typeof r.value==="string"?r.value:null;}).catch(()=>null);
+  return tail.then(()=>prefs.get({key:SAVE_KEY})).then(r=>{
+   if(!r||typeof r!=="object")return{status:"error",reason:"bad answer"};
+   if(typeof r.value==="string")return{status:"ok",text:r.value};
+   if(r.value===null||r.value===undefined)return{status:"missing"};
+   return{status:"error",reason:"bad answer"};
+  },e=>({status:"error",reason:String(e&&e.message||e)}));
  }
  return{put,checkpoint,read};
 }

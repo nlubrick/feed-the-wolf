@@ -47,9 +47,10 @@ test("Automatic save validation does not grant purchase entitlement",async()=>{
  assert.equal(progress.parse(raw).li,15);
  assert.equal(progress.parse('{"fullGame":true}'),null);
  await progress.replace(raw);
- const stamped=JSON.parse(local.getItem("ftw-save"));
+ const stamped=JSON.parse(local.getItem("ftw-save")),original=JSON.parse(raw);
  assert.equal(stamped.rev,1,"an imported save outranks the copies already here");
- delete stamped.rev;assert.deepEqual(stamped,JSON.parse(raw));
+ for(const k of Object.keys(original))assert.deepEqual(stamped[k],original[k],k+" is imported unchanged");
+ assert.ok(progress.parse(local.getItem("ftw-save")),"and is a whole save the launch check accepts");
  assert.equal(local.getItem("ftw-save-backup-v1"),local.getItem("ftw-save"));
  assert.equal(stamped.fullGame,undefined);
  assert.doesNotMatch(page,/id="progress-open"|id="progress-tools"|id="progress-import"|id="progress-download"/);
@@ -58,7 +59,7 @@ test("Automatic save validation does not grant purchase entitlement",async()=>{
 test("Web game awaits recovery before initializing, uses backups on saves, no test-only shortcuts in production",()=>{
  assert.match(page,/recovery=await window\.FTWProgress\.recover\(window\.FTWNativeSave\)/);
  assert.match(page,/if\(window\.FTWProgress\)window\.FTWProgress\.put\(text\)/);
- assert.match(page,/if\(!progressReady\|\|window\.FTWProgress\?\.blocked\(\)\)return null/);
+ assert.match(page,/if\(!progressReady\|\|reloadPending\|\|window\.FTWProgress\?\.blocked\(\)\)return null/);
  assert.doesNotMatch(page,/show\("progress-tools"\)/);
  const worker=fs.readFileSync(path.join(root,"service-worker.js"),"utf8");
  assert.match(worker,/progress-store-v1\.js/);
