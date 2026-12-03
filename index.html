@@ -601,6 +601,7 @@ button.quiet.danger[aria-pressed="true"]{background:var(--lava);border-color:var
 <!-- Covers the game while a purchase or restore is with the store (see lockForStore). -->
 <div id="store-lock" role="alertdialog" aria-modal="true" aria-live="polite" aria-labelledby="store-lock-text" hidden>
  <div class="store-lock-card"><p id="store-lock-text">Waiting for the store…</p>
+  <button class="go" id="store-lock-done" type="button" hidden>Back to the game</button>
   <button class="go" id="store-lock-reload" type="button" hidden>Taking too long? Reload the game</button></div>
 </div>
 
@@ -2571,7 +2572,8 @@ function lockForStore(){
   return function release(){
     if (storeLockToken !== token) return;
     clearTimeout(token.timer); storeLockToken = null;
-    $("store-lock").hidden = true; $("store-lock-reload").hidden = true;
+    $("store-lock").hidden = true; $("store-lock-reload").hidden = true; $("store-lock-done").hidden = true;
+    $("store-lock-text").textContent = "Waiting for the store…";
     document.body.classList.remove("store-locked");
     if (deferredSave){ deferredSave = false; save(); }
     const waiting = storeIdleWaiters; storeIdleWaiters = [];
@@ -2581,7 +2583,7 @@ function lockForStore(){
 for (const type of ["pointerdown","pointerup","mousedown","mouseup","touchstart","touchend","click","dblclick","contextmenu","keydown","keyup","wheel","submit"]){
   window.addEventListener(type, e => {
     if (!storeLocked()) return;
-    if (e.target && e.target.closest && e.target.closest("#store-lock-reload")) return;
+    if (e.target && e.target.closest && (e.target.closest("#store-lock-reload") || e.target.closest("#store-lock-done"))) return;
     e.preventDefault(); e.stopImmediatePropagation();
   }, {capture:true, passive:false});
 }
@@ -2672,22 +2674,54 @@ async function storeAction(action){
   finally{release();storeBusy=false;}
 }
 /* Offer codes (App Store Connect › In-App Purchases › The Full Adventure › Offer Codes): a free full game for friends
-   and family. Opening Apple's code sheet is treated like a purchase: checkpoint first, nothing else changes meanwhile.
-   What the code unlocks arrives through the store's change listener (storeChanged), as do codes redeemed in the App
-   Store app or through a redeem link. Family Sharing is deliberately off for this game: a code unlocks one Apple ID. */
+   and family. Family Sharing is deliberately off for this game: a code unlocks one Apple ID.
+   Apple's code window is treated like a purchase sheet, but Apple's call returns as soon as the window is up, not when
+   the player is finished with it. So: checkpoint first (never open the window without it); then the lock stays on, with
+   nothing able to change progress, until either the store reports what the code unlocked (the change listener) or the
+   player, back from Apple's window, taps Back to the game. If iOS restarts the game behind the window, the launch check
+   reloads the checkpoint and the change listener of the new page applies the code. */
+let redeemRelease = null;   // set while Apple's code window may be open; calling endRedeem() lifts the lock
+function endRedeem(){
+  const release = redeemRelease;
+  if (!release) return false;
+  redeemRelease = null; release();
+  storeBusy = false; updateStoreButtons();
+  return true;
+}
 async function redeemOfferCode(){
   const native = nativeStore();
-  if (storeBusy || !native || typeof native.redeemCode !== "function") return;
+  if (storeBusy || redeemRelease || !native || typeof native.redeemCode !== "function") return;
   storeBusy = true; updateStoreButtons();
   $("unlock-status").textContent = "Opening Apple's code window…";
   const release = lockForStore();
-  let message = "";
-  try {
-    if (!await secureSave()){ message = SAVE_NOT_CONFIRMED; return; }
-    try { await native.redeemCode(); } finally { release(); }
-    message = "Enter your code in Apple's window. The full game unlocks as soon as Apple confirms it.";
-  } catch(e){ message = "Codes can't be redeemed here right now. You can also redeem it in the App Store app, then come back."; }
-  finally { release(); storeBusy = false; updateStoreButtons(); if (message && !hasFullAccess()) $("unlock-status").textContent = message; }
+  let saved = false;
+  try { saved = await secureSave(); } catch(e){ saved = false; }
+  if (!saved){ release(); storeBusy = false; updateStoreButtons(); $("unlock-status").textContent = SAVE_NOT_CONFIRMED; return; }
+  redeemRelease = release;
+  try { await native.redeemCode(); }
+  catch(e){
+    endRedeem();
+    if (!hasFullAccess()) $("unlock-status").textContent = "Codes can't be redeemed here right now. You can also redeem it in the App Store app, then come back.";
+    return;
+  }
+  if (redeemRelease){        // still waiting: Apple's window is open
+    $("store-lock-text").textContent = "Enter your code in Apple's window. When you're done there, tap Back to the game.";
+    $("store-lock-done").hidden = false;
+  }
+}
+/* The player is back from Apple's window without the store having reported a code (cancelled, closed, or the report is
+   slow). Lift the lock and ask the store once more; a code that did work is applied when its answer arrives. */
+function redeemWindowClosed(){
+  if (!endRedeem()) return;
+  if (!hasFullAccess()) $("unlock-status").textContent = "If your code worked, the full game unlocks as soon as Apple confirms it. Restore purchases also checks.";
+  refreshStoreEntitlement();
+}
+/* Does this store answer give the player something they do not have yet (the full game, or more gem packs)? */
+function grantsSomethingNew(r){
+  if (!r || r.verified !== true) return false;
+  if (r.productId === FULL_UNLOCK_PRODUCT_ID && r.entitled === true && !fullGame) return true;
+  return !!r.gemPacks && typeof r.gemPacks === "object" &&
+    CATALOG.PRODUCTS.some(p => p.gems && Number.isSafeInteger(r.gemPacks[p.id]) && r.gemPacks[p.id] > (nativeGemPacks[p.id] || 0));
 }
 /* The store learned something new about this customer outside a call we made. Same rules as a launch check: wait until
    progress is loaded and any purchase in progress has finished. */
@@ -2699,9 +2733,13 @@ async function storeChanged(result){
 }
 function listenForStoreChanges(){
   const native = nativeStore();
-  if (native && typeof native.onChange === "function") native.onChange(result => { storeChanged(result); });
+  if (native && typeof native.onChange === "function") native.onChange(result => {
+    if (redeemRelease && grantsSomethingNew(result)) endRedeem();   // Apple confirmed a code: lift the lock, then apply it
+    storeChanged(result);
+  });
 }
 $("unlock-redeem").addEventListener("click",redeemOfferCode);
+$("store-lock-done").addEventListener("click",redeemWindowClosed);
 $("unlock-buy").addEventListener("click",()=>storeAction("purchase"));
 $("unlock-restore").addEventListener("click",()=>storeAction("restore"));
 $("unlock-back").addEventListener("click",()=>{

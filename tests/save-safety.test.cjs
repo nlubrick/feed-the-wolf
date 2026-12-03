@@ -123,10 +123,12 @@ const GAME=[
   between("let fullGame = false","/* Beta-only test tools"),
   "let BETA = null;",
   between("let lastStoreSeq","\n"),
+  between("let redeemRelease = null;","\n"),
   ...["ownsFullGame","hasFullAccess","stageForPuzzle","canEnterBonus","canPlay","nativeStore","storeGemCredits",
       "acceptGemPacks","noteStore","acceptEntitlement","placeAt","resumeUnlockedPlay","refreshStoreEntitlement",
       "storeAction","buyGemPack","secureSave","save","writeSave","start","bootGame","recheckProgress",
-      "storeLocked","storeIdle","lockForStore","finishBonusStage","saveWarning","listenForStoreChanges","storeChanged","redeemOfferCode"].map(fn),
+      "storeLocked","storeIdle","lockForStore","finishBonusStage","saveWarning","listenForStoreChanges","storeChanged","redeemOfferCode",
+      "endRedeem","redeemWindowClosed","grantsSomethingNew"].map(fn),
   between("const SAVE_NOT_CONFIRMED","\n")
 ].join("\n");
 assert.match(GAME,/let lastStoreSeq = 0;/);
@@ -142,7 +144,7 @@ function game({local=webStorage(),prefs=null,store=null,idb=null}={}){
   const ctx={window,localStorage:local,console:{warn(){}},events,setTimeout:fastTimeout,clearTimeout,
     location:{reload(){page.reloads++;events.push(["reload"]);}},
     document:{body:{classList:{add:c=>page.bodyClasses.add(c),remove:c=>page.bodyClasses.delete(c)}}},
-    $:id=>els[id]||(els[id]={id,textContent:"",hidden:id==="store-lock"||id==="store-lock-reload"||id==="save-warning",disabled:false}),els};
+    $:id=>els[id]||(els[id]={id,textContent:"",hidden:["store-lock","store-lock-reload","store-lock-done","save-warning"].includes(id),disabled:false}),els};
   const stubs=`
     var li=0,campaignStage=1,hardOn=false,daily=false,cleared={},stars={},owned={},worn={},gemUnlocked={},bonusResults={},
         legacyBonusGems=0,hints=0,hintPaid={},dailyDone={},seen={},fails={},gems=0,
@@ -167,8 +169,8 @@ function game({local=webStorage(),prefs=null,store=null,idb=null}={}){
   `;
   vm.runInNewContext(stubs+GAME+`
     this.api={save,secureSave,start,bootGame,storeAction,buyGemPack,refreshStoreEntitlement,acceptGemPacks,storeGemCredits,
-      storeLocked,lockForStore,finishBonusStage,redeemOfferCode,storeChanged,
-      get:()=>({li,campaignStage,hardOn,fullGame,progressReady,heldPosition,saveRev,nativeGemPacks,gems,reloadPending,owned,bonusResults}),
+      storeLocked,lockForStore,finishBonusStage,redeemOfferCode,storeChanged,redeemWindowClosed,
+      get:()=>({li,campaignStage,hardOn,fullGame,progressReady,heldPosition,saveRev,nativeGemPacks,gems,reloadPending,owned,bonusResults,storeBusy,redeeming:!!redeemRelease,hints,stars:Object.keys(stars).length}),
       set:o=>{if("li" in o)li=o.li;if("fullGame" in o)fullGame=o.fullGame;if("hardOn" in o)hardOn=o.hardOn;if("owned" in o)owned=o.owned;}};`,ctx);
   return Object.assign(ctx.api,{events,els,local,window,page,locked:()=>!ctx.$("store-lock").hidden});
 }
@@ -715,7 +717,8 @@ test("Importing a save outranks all four copies, and refuses if one cannot be re
    ====================================================================================================================== */
 function codeStore(){
   const s=controlledStore();s.listeners=[];s.redeemed=0;
-  s.redeemCode=()=>{s.calls.push("redeem");s.redeemed++;return Promise.resolve({seq:9});};
+  s.redeemAnswer=()=>Promise.resolve({seq:9});              // Apple's call: by default it resolves once the window is up
+  s.redeemCode=()=>{s.calls.push("redeem");s.redeemed++;return s.redeemAnswer();};
   s.onChange=cb=>{s.listeners.push(cb);return Promise.resolve(true);};
   s.emit=r=>s.listeners.forEach(cb=>cb(r));
   return s;
@@ -757,16 +760,16 @@ test("Redeeming a code: checkpoint first, screen locked while Apple's sheet open
   await redeeming;
   assert.deepEqual(store.calls.filter(c=>c!=="status"),["redeem"]);
   assert.equal(rev(prefs.data.get("ftw-save")),rev(local.getItem("ftw-save")),"native storage held the save before the sheet");
-  assert.equal(g.storeLocked(),false);
-  assert.match(g.els["unlock-status"].textContent,/Enter your code/);
+  assert.equal(g.storeLocked(),true,"still locked: Apple's window is open");
+  assert.match(g.els["store-lock-text"].textContent,/Enter your code/);assert.equal(g.els["store-lock-done"].hidden,false);
   store.emit(ENTITLED(10));await settle();                  // Apple confirmed the code
-  assert.equal(g.get().fullGame,true);
+  assert.equal(g.storeLocked(),false);assert.equal(g.get().fullGame,true);
 });
 test("Redeeming a code never opens Apple's sheet when the save cannot be confirmed",async()=>{
   const store=codeStore(),g=game({local:webStorage({"ftw-save":saveText(4,8)}),prefs:preferences({failSets:99}),store});
   await g.bootGame({});await settle();
   await within(g.redeemOfferCode());
-  assert.equal(store.redeemed,0);assert.equal(g.storeLocked(),false);
+  assert.equal(store.redeemed,0);assert.equal(g.storeLocked(),false);assert.equal(g.get().storeBusy,false);
   assert.match(g.els["unlock-status"].textContent,/could not be saved safely/);
 });
 test("A code redeemed in the App Store app while the game shows the demo unlocks it and returns the player to their level",async()=>{
@@ -801,4 +804,118 @@ test("A store change that arrives during a purchase waits until the purchase has
 test("The code button is on the unlock screen, hidden unless Apple's sheet is available",()=>{
   assert.match(html,/<button class="linkish" id="unlock-redeem" type="button" hidden>Have a code\? Redeem it<\/button>/);
   assert.match(html,/\$\("unlock-redeem"\)\.hidden = !\(native && typeof native\.redeemCode === "function"\) \|\| hasFullAccess\(\);/);
+});
+
+/* ================= Audit of #49: Apple's code window stays protected until it is closed ================= */
+/* A player on puzzle 31 in Hard Mode, with stars, a bought fox and hints, opens the unlock screen at a locked level. */
+function redeemer(extra={}){
+  const store=codeStore(),prefs=preferences();
+  const local=webStorage({"ftw-save":saveText(30,14,Object.assign({hard:true,stars:{0:3,1:2},owned:{wolf:true,fox:true},hints:2},extra))});
+  const g=game({local,prefs,store});
+  return{store,prefs,local,g};
+}
+const snapshot=g=>{const s=g.get();return{owned:JSON.stringify(s.owned),stars:s.stars,hints:s.hints,bonus:JSON.stringify(s.bonusResults)};};
+test("While Apple's code window is open nothing can change saved progress, even after Apple's call has returned",async()=>{
+  const {store,prefs,local,g}=redeemer();
+  await g.bootGame({});await settle();
+  await g.redeemOfferCode();await settle();
+  const checkpoint=local.getItem("ftw-save");
+  assert.equal(prefs.data.get("ftw-save"),checkpoint,"the checkpoint is in native storage");
+  assert.equal(g.storeLocked(),true);assert.equal(g.get().redeeming,true);
+  g.set({li:2,owned:{wolf:true}});assert.equal(g.save(),null,"a save attempt waits");
+  g.finishBonusStage(BONUS.at(50),true);                   // a mini-game timer firing behind the window
+  store.emit({productId:FULL,seq:30,verified:true,entitled:false,gemPacks:{},prices:{}});   // an update with nothing new
+  await tick(40);
+  assert.equal(g.storeLocked(),true,"an update that grants nothing does not lift the lock");
+  assert.equal(local.getItem("ftw-save"),checkpoint);assert.equal(prefs.data.get("ftw-save"),checkpoint);
+  assert.equal(g.get().bonusResults[50],undefined);
+});
+test("Code accepted: the lock lifts, the full game is applied once, and progress, items and stage stay as they were",async()=>{
+  const {store,local,g}=redeemer();
+  await g.bootGame({});await settle();
+  const before=snapshot(g);
+  assert.deepEqual([g.get().li,g.get().hardOn,g.get().fullGame],[4,false,false],"demo view while the code is unverified");
+  await g.redeemOfferCode();await settle();
+  store.emit(ENTITLED(40));store.emit(ENTITLED(41));store.emit(ENTITLED(42));   // RevenueCat may report more than once
+  store.pending.find(p=>p.kind==="status").resolve(ENTITLED(5));                // and the launch check answers too
+  await settle();
+  assert.equal(g.storeLocked(),false);assert.equal(g.get().fullGame,true);
+  assert.equal(g.events.filter(e=>e[0]==="show"&&e[1]==="game").length,1,"applied exactly once");
+  assert.deepEqual([g.get().li,g.get().hardOn],[30,true],"back to the saved level in Hard Mode");
+  assert.deepEqual(snapshot(g),before,"items, stars, hints and mini-game results untouched");
+  const saved=JSON.parse(local.getItem("ftw-save"));
+  assert.deepEqual([saved.li,saved.hard,saved.owned.fox],[30,true,true]);
+  // Later reports of the same code change nothing at all: no new save is even written.
+  const revNow=rev(local.getItem("ftw-save"));
+  store.emit(ENTITLED(43));store.emit(ENTITLED(44));await settle();
+  assert.equal(rev(local.getItem("ftw-save")),revNow);
+  assert.equal(g.events.filter(e=>e[0]==="toast"&&/chick/.test(e[1])).length<=1,true);
+});
+test("Code window cancelled or closed: Back to the game lifts the lock, asks the store once more, changes nothing",async()=>{
+  const {store,local,g}=redeemer();
+  await g.bootGame({});await settle();
+  store.pending.splice(0).forEach(p=>p.resolve({productId:FULL,seq:1,verified:true,entitled:false,gemPacks:{},prices:{}}));await settle();
+  const saved=local.getItem("ftw-save"),before=snapshot(g);
+  await g.redeemOfferCode();await settle();
+  const statusCalls=store.calls.filter(c=>c==="status").length;
+  g.redeemWindowClosed();await settle();
+  assert.equal(g.storeLocked(),false);assert.equal(g.get().storeBusy,false);assert.equal(g.els["store-lock-done"].hidden,true);
+  assert.equal(store.calls.filter(c=>c==="status").length,statusCalls+1,"the store is asked once more");
+  assert.match(g.els["unlock-status"].textContent,/If your code worked/);
+  assert.equal(g.get().fullGame,false);assert.deepEqual(snapshot(g),before);
+  assert.equal(JSON.parse(local.getItem("ftw-save")).li,30);
+  // A code that did work but was reported late is still applied, once, after the window has closed.
+  store.pending.find(p=>p.kind==="status").resolve(ENTITLED(60));await settle();
+  assert.equal(g.get().fullGame,true);assert.equal(g.get().li,30);
+  g.redeemWindowClosed();assert.equal(g.storeLocked(),false,"a second tap does nothing");
+  void saved;
+});
+test("Apple's window fails to open: the lock lifts at once and nothing changes",async()=>{
+  const {store,local,g}=redeemer();
+  store.redeemAnswer=()=>Promise.reject(new Error("StoreKit unavailable"));
+  await g.bootGame({});await settle();
+  const before=snapshot(g);
+  await within(g.redeemOfferCode());
+  assert.equal(g.storeLocked(),false);assert.equal(g.get().storeBusy,false);assert.equal(g.get().redeeming,false);
+  assert.match(g.els["unlock-status"].textContent,/can't be redeemed here/);
+  assert.deepEqual(snapshot(g),before);assert.equal(JSON.parse(local.getItem("ftw-save")).li,30);
+});
+test("A code reported before Apple's call even returns still lifts the lock and applies once",async()=>{
+  const {store,g}=redeemer();
+  let openWindow;store.redeemAnswer=()=>new Promise(r=>{openWindow=r;});
+  await g.bootGame({});await settle();
+  const redeeming=g.redeemOfferCode();await settle();
+  store.emit(ENTITLED(70));await settle();
+  assert.equal(g.storeLocked(),false);assert.equal(g.get().fullGame,true);
+  openWindow({seq:71});await redeeming;
+  assert.equal(g.storeLocked(),false,"the lock is not put back once the code is in");
+  assert.equal(g.els["store-lock-done"].hidden,true);
+});
+test("iOS restarts the game behind Apple's window: the checkpoint loads and the code is applied without losing progress",async()=>{
+  const {store,prefs,local,g}=redeemer({gemUnlocked:{fox:15}});
+  await g.bootGame({});await settle();
+  await g.redeemOfferCode();await settle();
+  const checkpoint=prefs.data.get("ftw-save");
+  // The web view comes back with an older copy of its own storage (what 1.0.0 lost), and a fresh page.
+  local.setItem("ftw-save",saveText(1,3));local.setItem("ftw-save-backup-v1",saveText(1,3));
+  const store2=codeStore(),after=game({local,prefs,store:store2});
+  await after.bootGame({});await settle();
+  assert.equal(JSON.parse(local.getItem("ftw-save")).li,30,"the checkpoint is the newest copy and is restored");
+  assert.ok(rev(local.getItem("ftw-save"))>=rev(checkpoint));
+  assert.equal(after.storeLocked(),false,"a fresh page has no lock");
+  store2.emit(ENTITLED(1));await settle();                 // the new page's listener hears about the code
+  assert.equal(after.get().fullGame,true);assert.deepEqual([after.get().li,after.get().hardOn],[30,true]);
+  assert.equal(after.get().owned.fox,true);
+  assert.equal(JSON.parse(local.getItem("ftw-save")).gemUnlocked.fox,15,"gem spending record kept");
+  void g;
+});
+test("The lock card's Back to the game button gets through the input blocker",()=>{
+  const block=between('for (const type of ["pointerdown"','$("store-lock-reload").addEventListener');
+  const listeners=[];
+  vm.runInNewContext(block,{window:{addEventListener:(type,fn)=>listeners.push({type,fn})},storeLocked:()=>true});
+  const fire=sel=>{const e={target:{closest:s=>s===sel?{}:null},stopped:0,stopImmediatePropagation(){this.stopped++;},preventDefault(){}};
+    for(const l of listeners)if(l.type==="click")l.fn(e);return e;};
+  assert.equal(fire("#store-lock-done").stopped,0);assert.equal(fire("#store-lock-reload").stopped,0);
+  assert.equal(fire("#unlock-buy").stopped,1);
+  assert.match(html,/\$\("store-lock-done"\)\.addEventListener\("click",redeemWindowClosed\);/);
 });
