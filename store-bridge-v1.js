@@ -5,7 +5,7 @@
 (function(root){
 "use strict";
 const SAVE_KEY="ftw-save";
-function create(plugin,key,catalog){
+function create(plugin,key,catalog,platform){
  const packs=catalog.PRODUCTS.filter(p=>p.gems>0).map(p=>p.id),ids=catalog.PRODUCTS.map(p=>p.id);
  let ready=null,products=null,tail=Promise.resolve(),seq=0;
  const init=()=>ready||(ready=Promise.resolve(plugin.configure({apiKey:key})).catch(e=>{ready=null;throw e;}));
@@ -39,7 +39,21 @@ function create(plugin,key,catalog){
    try{const r=await plugin.purchaseStoreProduct({product});return summary(r&&r.customerInfo,productId,n);}
    catch(e){if(e&&e.userCancelled)return{productId,seq:n,verified:false,entitled:false,cancelled:true};throw e;}
   });},
-  restore(productId){return serial(async n=>{await init();const r=await plugin.restorePurchases();try{await loadProducts();}catch(e){}return summary(r&&r.customerInfo,productId,n);});}
+  restore(productId){return serial(async n=>{await init();const r=await plugin.restorePurchases();try{await loadProducts();}catch(e){}return summary(r&&r.customerInfo,productId,n);});},
+  /* iPhone only: Apple's own sheet for typing an offer code (free full game for friends and family, say). It returns as
+     soon as the sheet is up; what the code unlocks arrives later through onChange. */
+  redeemCode:platform==="ios"&&typeof plugin.presentCodeRedemptionSheet==="function"
+   ?()=>serial(async n=>{await init();await plugin.presentCodeRedemptionSheet();return{seq:n};}):undefined,
+  /* Calls back with the store's answer whenever RevenueCat learns something new about this customer outside a call made
+     here: a code redeemed in Apple's sheet or the App Store app, an Ask to Buy approval.
+     Resolves true once listening. */
+  onChange(callback){
+   if(typeof plugin.addCustomerInfoUpdateListener!=="function")return Promise.resolve(false);
+   return init().then(()=>plugin.addCustomerInfoUpdateListener(info=>{
+    let answer=null;try{answer=summary(info,catalog.FULL_ID,++seq);}catch(e){return;}
+    try{callback(answer);}catch(e){}
+   })).then(()=>true,()=>false);
+  }
  };
 }
 /* A copy of the save in native app storage (Capacitor Preferences). iOS can restart the game's web view behind an Apple
@@ -87,7 +101,7 @@ root.FTWStoreBridge=Object.freeze({create,backup});
 const cap=root.Capacitor,plugins=cap&&cap.Plugins,platform=cap&&typeof cap.getPlatform==="function"?cap.getPlatform():"web";
 const cfg=root.FTW_STORE_CONFIG||{},key=cfg.revenueCat&&cfg.revenueCat[platform];
 if((platform==="ios"||platform==="android")&&plugins){
- if(plugins.Purchases&&typeof key==="string"&&key.length>8&&root.FTWCatalog)root.FeedTheWolfStore=create(plugins.Purchases,key,root.FTWCatalog);
+ if(plugins.Purchases&&typeof key==="string"&&key.length>8&&root.FTWCatalog)root.FeedTheWolfStore=create(plugins.Purchases,key,root.FTWCatalog,platform);
  if(plugins.Preferences)root.FTWNativeSave=backup(plugins.Preferences);
 }
 })(typeof window!=="undefined"?window:globalThis);
