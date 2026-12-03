@@ -2676,11 +2676,14 @@ async function storeAction(action){
 /* Offer codes (App Store Connect › In-App Purchases › The Full Adventure › Offer Codes): a free full game for friends
    and family. Family Sharing is deliberately off for this game: a code unlocks one Apple ID.
    Apple's code window is treated like a purchase sheet, but Apple's call returns as soon as the window is up, not when
-   the player is finished with it. So: checkpoint first (never open the window without it); then the lock stays on, with
-   nothing able to change progress, until either the store reports what the code unlocked (the change listener) or the
-   player, back from Apple's window, taps Back to the game. If iOS restarts the game behind the window, the launch check
-   reloads the checkpoint and the change listener of the new page applies the code. */
-let redeemRelease = null;   // set while Apple's code window may be open; calling endRedeem() lifts the lock
+   the player is finished with it, and store answers (which RevenueCat also reports for ordinary status checks) say
+   nothing about whether the window is closed. So: checkpoint first (never open the window without it); then the lock
+   stays on, with nothing able to change progress, until Apple's call has settled AND the player, back from Apple's
+   window, taps Back to the game. Store answers that arrive meanwhile wait (storeIdle) and are applied after that, and
+   the store is asked once more. If iOS restarts the game behind the window, the launch check reloads the checkpoint and
+   the change listener of the new page applies the code. */
+let redeemRelease = null;        // from the checkpoint until Back to the game; endRedeem() lifts the lock
+let redeemSheetSettled = false;  // Apple's call has returned, so the Back button may be offered
 function endRedeem(){
   const release = redeemRelease;
   if (!release) return false;
@@ -2697,32 +2700,27 @@ async function redeemOfferCode(){
   let saved = false;
   try { saved = await secureSave(); } catch(e){ saved = false; }
   if (!saved){ release(); storeBusy = false; updateStoreButtons(); $("unlock-status").textContent = SAVE_NOT_CONFIRMED; return; }
-  redeemRelease = release;
-  try { await native.redeemCode(); }
+  redeemRelease = release; redeemSheetSettled = false;
+  try { await native.redeemCode(); }       // queued behind any store call already running, then opens Apple's window
   catch(e){
-    endRedeem();
+    endRedeem();                           // the window never opened
     if (!hasFullAccess()) $("unlock-status").textContent = "Codes can't be redeemed here right now. You can also redeem it in the App Store app, then come back.";
     return;
   }
-  if (redeemRelease){        // still waiting: Apple's window is open
-    $("store-lock-text").textContent = "Enter your code in Apple's window. When you're done there, tap Back to the game.";
-    $("store-lock-done").hidden = false;
-  }
+  if (!redeemRelease) return;
+  redeemSheetSettled = true;
+  $("store-lock-text").textContent = "Enter your code in Apple's window. When you're done there, tap Back to the game.";
+  $("store-lock-done").hidden = false;
 }
 /* The player is back from Apple's window without the store having reported a code (cancelled, closed, or the report is
    slow). Lift the lock and ask the store once more; a code that did work is applied when its answer arrives. */
 function redeemWindowClosed(){
-  if (!endRedeem()) return;
+  if (!redeemRelease || !redeemSheetSettled) return;
+  endRedeem();                             // waiting store answers are applied now
   if (!hasFullAccess()) $("unlock-status").textContent = "If your code worked, the full game unlocks as soon as Apple confirms it. Restore purchases also checks.";
   refreshStoreEntitlement();
 }
-/* Does this store answer give the player something they do not have yet (the full game, or more gem packs)? */
-function grantsSomethingNew(r){
-  if (!r || r.verified !== true) return false;
-  if (r.productId === FULL_UNLOCK_PRODUCT_ID && r.entitled === true && !fullGame) return true;
-  return !!r.gemPacks && typeof r.gemPacks === "object" &&
-    CATALOG.PRODUCTS.some(p => p.gems && Number.isSafeInteger(r.gemPacks[p.id]) && r.gemPacks[p.id] > (nativeGemPacks[p.id] || 0));
-}
+
 /* The store learned something new about this customer outside a call we made. Same rules as a launch check: wait until
    progress is loaded and any purchase in progress has finished. */
 async function storeChanged(result){
@@ -2733,10 +2731,7 @@ async function storeChanged(result){
 }
 function listenForStoreChanges(){
   const native = nativeStore();
-  if (native && typeof native.onChange === "function") native.onChange(result => {
-    if (redeemRelease && grantsSomethingNew(result)) endRedeem();   // Apple confirmed a code: lift the lock, then apply it
-    storeChanged(result);
-  });
+  if (native && typeof native.onChange === "function") native.onChange(result => { storeChanged(result); });
 }
 $("unlock-redeem").addEventListener("click",redeemOfferCode);
 $("store-lock-done").addEventListener("click",redeemWindowClosed);
