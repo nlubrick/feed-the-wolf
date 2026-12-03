@@ -45,7 +45,7 @@ function create(plugin,key,catalog,platform){
   redeemCode:platform==="ios"&&typeof plugin.presentCodeRedemptionSheet==="function"
    ?()=>serial(async n=>{await init();await plugin.presentCodeRedemptionSheet();return{seq:n};}):undefined,
   /* Calls back with the store's answer whenever RevenueCat learns something new about this customer outside a call made
-     here: a code redeemed in Apple's sheet or the App Store app, a Family Sharing grant, an Ask to Buy approval.
+     here: a code redeemed in Apple's sheet or the App Store app, an Ask to Buy approval.
      Resolves true once listening. */
   onChange(callback){
    if(typeof plugin.addCustomerInfoUpdateListener!=="function")return Promise.resolve(false);

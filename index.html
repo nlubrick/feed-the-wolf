@@ -2670,7 +2670,7 @@ async function storeAction(action){
 /* Offer codes (App Store Connect › In-App Purchases › The Full Adventure › Offer Codes): a free full game for friends
    and family. Opening Apple's code sheet is treated like a purchase: checkpoint first, nothing else changes meanwhile.
    What the code unlocks arrives through the store's change listener (storeChanged), as do codes redeemed in the App
-   Store app or through a redeem link. */
+   Store app or through a redeem link. Family Sharing is deliberately off for this game: a code unlocks one Apple ID. */
 async function redeemOfferCode(){
   const native = nativeStore();
   if (storeBusy || !native || typeof native.redeemCode !== "function") return;

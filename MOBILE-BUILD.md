@@ -80,7 +80,7 @@ Offer codes are set up in App Store Connect; no app update is needed to hand the
 3. Codes can take up to an hour to work. Make a **sandbox** code first and redeem it on a TestFlight build to check it.
 4. Friends redeem in the App Store app (profile › Redeem Gift Card or Code) or with `https://apps.apple.com/redeem?ctx=offercodes&id=6835606492&code=CODE`, then open the game. On the current 1.0.0 they may need to tap **Restore Purchases**. From this release on, the game also unlocks by itself when Apple confirms a code (store change listener), and the unlock screen has **Have a code? Redeem it**, which opens Apple's own code sheet (iPhone only; same save checkpoint and lock as a purchase).
 
-Family alternative: turning on **Family Sharing** for The Full Adventure shares one purchase with up to five family members automatically. Apple does not let you turn it off again.
+**Family Sharing stays off** for The Full Adventure (it is off unless someone turns it on, and Apple does not allow turning it off again). A purchase or a redeemed code belongs to that one Apple ID and is not shared with the buyer's family. Use **one-time-use** codes, so each code unlocks one person; a custom code works for anyone who has it, up to its limit.
 
 ## Ratings
 
